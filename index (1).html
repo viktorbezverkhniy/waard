@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="uk" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <title>waard. — Живий гаманець, накладні та зміни для HoReCa</title>
+
+  <!-- Повний набір PWA мета-тегів для iOS та Android -->
+  <meta name="application-name" content="waard.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="waard.">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta id="meta-theme-color" name="theme-color" content="#F8F9FA">
+
+  <!-- Inline SVG Favicon (графіт #141619 + лігатура aa + бурштинова крапка #F59E0B) -->
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23141619'/%3E%3Cpath fill-rule='evenodd' clip-rule='evenodd' d='M16.2 21C10.6 21 6.8 24.7 6.8 29.7C6.8 34.8 10.6 38.5 16.1 38.5C18.9 38.5 21.1 37.3 22.4 35.5V38H26.4V24.7H30.1C28.9 26.1 28.2 27.8 28.2 29.7C28.2 34.8 32 38.5 37.5 38.5C40.3 38.5 42.5 37.3 43.8 35.5V38H47.8V21H16.2ZM16.7 34.9C13.4 34.9 11 32.7 11 29.7C11 26.7 13.4 24.6 16.7 24.6C20 24.6 22.4 26.7 22.4 29.7C22.4 32.7 20 34.9 16.7 34.9ZM38.1 34.9C34.8 34.9 32.4 32.7 32.4 29.7C32.4 26.7 34.8 24.6 38.1 24.6C41.4 24.6 43.8 26.7 43.8 29.7C43.8 32.7 41.4 34.9 38.1 34.9Z' fill='%23FFFFFF'/%3E%3Ccircle cx='55.5' cy='35' r='3.6' fill='%23F59E0B'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+  <!-- Десктоп-панель керування -->
+  <div class="desktop-bar">
+    <span><strong>waard.</strong> • PWA</span>
+    <div class="desktop-actions">
+      <button class="desktop-btn" onclick="resetDemo()">Скинути демо</button>
+    </div>
+  </div>
+
+  <!-- Мобільна оболонка PWA -->
+  <div class="app-shell">
+
+    <!-- ШАПКА -->
+    <header class="app-header">
+      <div class="header-left">
+        <button class="logo-btn" onclick="switchTab('kasa')" aria-label="waard.">
+          <svg class="logo-svg" viewBox="0 0 132 34" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M2.5 10.5L8.2 27.5H12.2L16.8 14.8L21.4 27.5H25.4L31.1 10.5H26.9L23.3 22.3L18.9 10.5H14.7L10.3 22.3L6.7 10.5H2.5Z" fill="var(--brand-ink)"></path>
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M43.2 10.5C37.6 10.5 33.8 14.2 33.8 19.2C33.8 24.3 37.6 28 43.1 28C45.9 28 48.1 26.8 49.4 25V27.5H53.4V14.2H57.1C55.9 15.6 55.2 17.3 55.2 19.2C55.2 24.3 59 28 64.5 28C67.3 28 69.5 26.8 70.8 25V27.5H74.8V10.5H43.2ZM43.7 24.4C40.4 24.4 38 22.2 38 19.2C38 16.2 40.4 14.1 43.7 14.1C47 14.1 49.4 16.2 49.4 19.2C49.4 22.2 47 24.4 43.7 24.4ZM65.1 24.4C61.8 24.4 59.4 22.2 59.4 19.2C59.4 16.2 61.8 14.1 65.1 14.1C68.4 14.1 70.8 16.2 70.8 19.2C70.8 22.2 68.4 24.4 65.1 24.4Z" fill="var(--brand-ink)"></path>
+            <path d="M80 27.5H84.1V19.3C84.1 15.8 86.2 14.3 89.2 14.3H90.4V10.5H89C86.5 10.5 84.8 11.6 83.9 13.5V10.5H80V27.5Z" fill="var(--brand-ink)"></path>
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M108.4 3.5V13.1C107.1 11.4 104.9 10.3 102.1 10.3C96.7 10.3 92.8 14.1 92.8 19.2C92.8 24.3 96.7 28 102.1 28C104.9 28 107.1 26.8 108.4 25V27.5H112.5V3.5H108.4ZM102.7 24.4C99.4 24.4 97 22.2 97 19.2C97 16.2 99.4 14 102.7 14C106 14 108.4 16.2 108.4 19.2C108.4 22.2 106 24.4 102.7 24.4Z" fill="var(--brand-ink)"></path>
+            <circle cx="122.5" cy="24.5" r="3.4" fill="#F59E0B"></circle>
+          </svg>
+        </button>
+
+        <div class="venue-wrap">
+          <select id="venue-select" class="venue-select" onchange="changeVenue(this.value)">
+            <option value="center">Кав’ярня • Центр</option>
+            <option value="park">Бістро • Парк</option>
+            <option value="all">Усі точки (2)</option>
+          </select>
+          <svg class="venue-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"></path>
+          </svg>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <button id="pulse-btn" class="icon-btn" onclick="openPulseModal()" title="Вечірній пульс 22:00">
+          <span>22:00</span>
+          <span id="pulse-dot" class="pulse-dot" style="display: block;"></span>
+        </button>
+        <button id="theme-toggle" class="icon-btn" onclick="toggleTheme()" title="Світла / Темна тема" aria-label="Тема">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- БАНЕР ВСТАНОВЛЕННЯ PWA (iOS Safari / Android beforeinstallprompt) -->
+    <div id="install-banner" class="install-banner">
+      <span id="install-banner-text">Встанови <strong>waard.</strong> на екран телефона</span>
+      <div class="row-gap">
+        <button id="install-action-btn" class="install-banner-btn" style="display:none;" onclick="triggerAndroidInstall()">Встановити</button>
+        <button class="install-close" onclick="dismissInstallBanner()" aria-label="Закрити">✕</button>
+      </div>
+    </div>
+
+    <!-- ОСНОВНИЙ ЕКРАН -->
+    <main id="main-content" class="app-main"></main>
+
+    <!-- НИЖНЯ НАВІГАЦІЯ -->
+    <nav id="app-nav" class="app-nav"></nav>
+
+    <!-- BOTTOM SHEET: ГОЛОС / ФОТО НАКЛАДНОЇ / Z-ЗВІТ -->
+    <div id="sheet-root" class="sheet-root">
+      <div class="sheet-backdrop" onclick="closeSheet()"></div>
+      <div class="sheet-panel">
+        <div style="display:flex; justify-content:center; padding:10px 0 4px;">
+          <div style="width:38px; height:4px; border-radius:99px; background:var(--border-strong);"></div>
+        </div>
+        <div style="padding:4px 14px 12px; border-bottom:1px solid var(--border);">
+          <div class="row-between" style="margin-bottom:10px;">
+            <strong style="font-size:15px;">Швидкий ввід • waard.</strong>
+            <button onclick="closeSheet()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer; padding:2px 6px;">✕</button>
+          </div>
+          <div class="sheet-tabs">
+            <button class="sheet-tab" data-stab="voice" onclick="setSheetTab('voice')">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/><path stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 01-14 0v-2M12 19v4m-4 0h8"/></svg>
+              <span>Голос</span>
+            </button>
+            <button class="sheet-tab" data-stab="invoice" onclick="setSheetTab('invoice')">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M14.5 4h-5L7 7H4a2 2 0 00-2 2v9a2 2 0 002 2h16a2 2 0 002-2V9a2 2 0 00-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+              <span>Накладна</span>
+            </button>
+            <button class="sheet-tab" data-stab="zreport" onclick="setSheetTab('zreport')">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/></svg>
+              <span>Z-звіт</span>
+            </button>
+          </div>
+        </div>
+        <div id="sheet-body" style="padding:14px; overflow-y:auto; display:flex; flex-direction:column; gap:12px;"></div>
+      </div>
+    </div>
+
+    <!-- УНІВЕРСАЛЬНА МОДАЛКА -->
+    <div id="modal-overlay" class="modal-overlay" onclick="if(event.target===this) closeModal()">
+      <div id="modal-card" class="modal-card"></div>
+    </div>
+
+    <!-- TOAST -->
+    <div id="toast-host" class="toast-host"></div>
+  </div>
+
+  <script src="parser.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
