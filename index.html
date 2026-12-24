@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>waard. — Живий гаманець, накладні та зміни для HoReCa</title>
+  <title>waard. — Каса, витрати й борги малого бізнесу</title>
 
   <!-- Повний набір PWA мета-тегів для iOS та Android -->
   <meta name="application-name" content="waard.">
@@ -23,7 +23,7 @@
   <div class="desktop-bar">
     <span><strong>waard.</strong> • PWA</span>
     <div class="desktop-actions">
-      <button class="desktop-btn" onclick="resetDemo()">Скинути демо</button>
+      <button class="desktop-btn" onclick="toggleDemo()">Демо / свій облік</button>
     </div>
   </div>
 
@@ -45,9 +45,6 @@
 
         <div class="venue-wrap">
           <select id="venue-select" class="venue-select" onchange="changeVenue(this.value)">
-            <option value="center">Кав’ярня • Центр</option>
-            <option value="park">Бістро • Парк</option>
-            <option value="all">Усі точки (2)</option>
           </select>
           <svg class="venue-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7"></path>
@@ -123,6 +120,7 @@
     <div id="toast-host" class="toast-host"></div>
   </div>
 
+  <script src="ledger.js"></script>
   <script src="parser.js"></script>
   <script src="app.js"></script>
 </body>

@@ -57,7 +57,7 @@ function initPwaManifestAndIcons() {
     const manifest = {
       name: 'waard.',
       short_name: 'waard.',
-      description: 'Живий гаманець поза касою, FIFO-борги та голосовий облік для HoReCa',
+      description: 'Щоденна каса, витрати й борги малого бізнесу',
       start_url: '.',
       display: 'standalone',
       background_color: '#141619',
@@ -123,201 +123,352 @@ function dismissInstallBanner() {
 // =========================================================================
 // 2. СТАН ДОДАТКУ, КАНАЛИ ОПЛАТИ ТА LOCALSTORAGE
 // =========================================================================
-const STORAGE_KEY = 'waard_pwa_deploy_v1';
+const STORAGE_KEY = 'waard_ledger_v1';
+const DEMO_KEY = 'waard_ledger_demo_v1';
+let demoMode = false;
+let loadProblem = '';
+let saveBlocked = false;
+try { demoMode = localStorage.getItem('waard_mode') === 'demo'; } catch (e) {}
+const storageKey = () => (demoMode ? DEMO_KEY : STORAGE_KEY);
 
+const CURRENCIES = { UAH: '₴', EUR: '€', PLN: 'zł', CZK: 'Kč', GBP: '£' };
 const CHANNELS = {
-  cash: { label: 'Готівка', affectsCash: true },
-  card: { label: 'Картка', affectsCash: false },
-  delivery: { label: 'Доставка', affectsCash: false },
-  transfer: { label: 'Переказ', affectsCash: false },
-  unknown: { label: 'Уточнити', affectsCash: false }
+  cash: { label: 'Готівка' },
+  card: { label: 'Картка' },
+  delivery: { label: 'Доставка' },
+  transfer: { label: 'Переказ' },
+  unknown: { label: 'Уточнити' }
 };
+const SIMPLE_TAGS = ['expense', 'income', 'refund', 'staff_advance', 'owner_draw', 'owner_deposit', 'collection'];
 
-function isoDaysAgo(n) {
-  const d = new Date();
-  d.setDate(d.getDate() - n);
-  return d.toISOString().slice(0, 10);
+// Зміна стану "все або нічого". Успіх показуємо лише після справжнього запису.
+function mutate(fn) {
+  const before = JSON.stringify(state);
+  try { fn(); } catch (err) {
+    state = JSON.parse(before);
+    toast(err.message || 'Не вдалося зберегти');
+    return false;
+  }
+  if (saveState()) return true;
+  state = JSON.parse(before);
+  toast('НЕ збережено: сховище телефона недоступне або переповнене');
+  return false;
+}
+
+const cur = () => CURRENCIES[state.base_currency] || state.base_currency;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const majorValue = (minor, zero = false) => (!minor && !zero ? '' : (minor % 100 ? (minor / 100).toFixed(2) : String(minor / 100)));
+const scopeVenue = () => (state.venue === 'all' ? null : state.venue);
+const scopeDate = () => Ledger.currentDate(state, activeVenueId());
+const listOps = (venueId = scopeVenue()) => state.operations.filter(o => o.kind !== 'reversal' && (!venueId || o.venue_id === venueId));
+const opAmount = (op) => {
+  if (op.pnl_minor) return op.pnl_minor;
+  const pick = op.legs.find(l => l.account === 'cash') || op.legs.find(l => l.account === 'bank') || op.legs.find(l => l.minor < 0) || op.legs[0];
+  return pick.minor;
+};
+const ACCOUNT_CHANNEL = { cash: 'cash', bank: 'transfer', card_pending: 'card', delivery_pending: 'delivery', unclassified: 'unknown', owner: 'cash' };
+function opChannel(op) {
+  const main = op.legs.find(l => l.account === 'unclassified') || op.legs.find(l => l.account === 'cash') || op.legs[0];
+  return main.account.startsWith('supplier:') ? 'debt' : (ACCOUNT_CHANNEL[main.account] || 'cash');
+}
+function opChannelLabel(op) {
+  const main = op.legs.filter(l => l.account !== 'tips');
+  if (op.kind === 'expense' && main.length > 1) return 'Частинами';
+  if (op.kind === 'income' && main.length > 1) return 'Готівка + картка';
+  const ch = opChannel(op);
+  return ch === 'debt' ? 'В борг' : CHANNELS[ch].label;
+}
+const opTime = (op) => Ledger.localParts(new Date(op.occurred_at), state.venues[op.venue_id].timezone).hm;
+function dayLabel(ymd, venueId = activeVenueId()) {
+  const today = Ledger.currentDate(state, venueId);
+  if (ymd === today) return 'Сьогодні';
+  if (ymd === Ledger.addDays(today, -1)) return 'Вчора';
+  return ymd.slice(8) + '.' + ymd.slice(5, 7);
+}
+const weekday = (ymd) => ['Нд', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'][new Date(ymd + 'T12:00:00Z').getUTCDay()];
+const modalHead = (title) => `
+  <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
+    <strong>${title}</strong>
+    <button onclick="closeModal()" aria-label="Закрити" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
+  </div>`;
+
+function addSupplier(venueId, name) {
+  const sup = { id: Ledger.uuid(), venueId, name, aliases: [] };
+  state.suppliers.unshift(sup);
+  return sup;
+}
+const staffOn = (st) => !!st.checkIn && !st.checkOut;
+function staffAccrued(st) {
+  if (!st.checkIn) return 0;
+  const v = state.venues[st.venueId];
+  return Ledger.businessDate(new Date(st.checkIn), v.timezone) === Ledger.currentDate(state, st.venueId) ? st.rate : 0;
+}
+const staffAdvances = (st) => {
+  const d = Ledger.currentDate(state, st.venueId);
+  return -state.operations.filter(o => o.tag === 'staff_advance' && o.counterparty_id === st.id && o.business_date === d).reduce((a, o) => a + o.pnl_minor, 0);
+};
+function lastCloseToday(venueId) {
+  const s = Ledger.closedShifts(state, venueId).pop();
+  return s && Ledger.businessDate(new Date(s.closed_at), s.timezone) === Ledger.currentDate(state, venueId) ? s : null;
+}
+function openAddStaffModal() {
+  openModal(`
+    ${modalHead('Новий працівник')}
+    <div style="padding:16px; display:flex; flex-direction:column; gap:10px;">
+      <input id="staff-name" class="input-field" placeholder="Ім’я" />
+      <input id="staff-role" class="input-field" placeholder="Роль: бариста, майстер..." />
+      <input id="staff-rate" class="input-field tabular" inputmode="decimal" placeholder="Ставка за зміну, ${cur()}" />
+      <button class="btn btn-primary" onclick="addStaff()">Додати</button>
+    </div>`);
+}
+function addStaff() {
+  const v = (id) => document.getElementById(id).value.trim();
+  const rate = v('staff-rate') ? Ledger.toMinor(v('staff-rate')) : 0;
+  if (!v('staff-name') || !(rate >= 0)) { toast('Перевірте ім’я і ставку'); return; }
+  if (!mutate(() => state.staff.push({ id: Ledger.uuid(), venueId: activeVenueId(), name: v('staff-name'), aliases: [], role: v('staff-role') || 'Працівник', rate, checkIn: null, checkOut: null }))) return;
+  closeModal(); render();
+}
+
+// --- Початок дня, копія та відновлення ---
+function startDay() {
+  const counted = Ledger.toMinor(document.getElementById('rec-actual').value);
+  if (!(counted >= 0)) { toast('Введіть перераховану суму'); return; }
+  if (!mutate(() => Ledger.openShift(state, ui.count.venueId, counted))) return;
+  closeModal(); render();
+  toast('День розпочато ✓');
+}
+function saveFile(name, content, mime) {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+async function restoreBackup(e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+    if (data.schema_version !== Ledger.SCHEMA_VERSION || !Array.isArray(data.operations) || !Array.isArray(data.shifts) || !data.venues) throw new Error('Це не копія waard.');
+    const problem = Ledger.verify(data);
+    if (problem) throw new Error(problem);
+  } catch (err) { toast('Копію не відновлено: ' + (err.message || 'файл пошкоджено')); return; }
+  if (!confirm(`У копії ${data.operations.length} записів, зараз у телефоні ${state.operations.length}. Замінити поточний облік копією?`)) return;
+  saveBlocked = false;
+  if (!mutate(() => { state = data; })) return;
+  loadProblem = '';
+  render();
+  toast('Облік відновлено ✓');
+}
+function toggleDemo() {
+  demoMode = !demoMode;
+  loadProblem = '';
+  saveBlocked = false;
+  try { localStorage.setItem('waard_mode', demoMode ? 'demo' : 'real'); } catch (e) {}
+  state = loadState();
+  saveState();
+  render();
+}
+function statusStrips() {
+  const strips = [];
+  const strip = (text, btn = '') => `<div class="alert-strip"><span>${text}</span>${btn}</div>`;
+  if (demoMode) strips.push(strip('<strong>ДЕМО.</strong> Усі цифри вигадані', '<button class="btn btn-accent btn-sm" onclick="toggleDemo()">До свого обліку</button>'));
+  if (loadProblem) strips.push(strip(esc(loadProblem)));
+  if (!demoMode && state.operations.length) {
+    const days = state.last_backup_at ? Math.floor((Date.now() - new Date(state.last_backup_at)) / 864e5) : null;
+    if (days === null || days >= 1) strips.push(strip(days === null ? 'Дані лише на цьому телефоні. Копії ще немає' : `Остання копія: ${days} дн. тому`, '<button class="btn btn-accent btn-sm" onclick="downloadExport(\'json\')">Зберегти копію</button>'));
+  }
+  return strips.join('');
+}
+
+// --- Фото документів: IndexedDB, а не localStorage ---
+function photoDb() {
+  return new Promise((resolve, reject) => {
+    const r = indexedDB.open('waard_photos', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('photos');
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+}
+async function storePhoto(file) {
+  try {
+    const small = await shrinkPhoto(file, 1600);
+    const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+    const sha256 = [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+    const db = await photoDb();
+    await new Promise((resolve, reject) => {
+      const t = db.transaction('photos', 'readwrite');
+      t.objectStore('photos').put(small, sha256);
+      t.oncomplete = resolve;
+      t.onerror = () => reject(t.error);
+    });
+    return { sha256 };
+  } catch (e) {
+    toast('Фото не вдалося зберегти на телефоні');
+    return null;
+  }
+}
+async function showPhoto(sha) {
+  const host = document.getElementById('photo-host');
+  try {
+    const db = await photoDb();
+    const blob = await new Promise((resolve, reject) => {
+      const r = db.transaction('photos').objectStore('photos').get(sha);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    host.innerHTML = blob ? `<img src="${URL.createObjectURL(blob)}" alt="Фото документа" style="width:100%; border-radius:12px;" />` : '<div class="label-xs">Фото немає на цьому телефоні</div>';
+  } catch (e) { host.textContent = 'Фото недоступне'; }
+}
+async function shrinkPhoto(file, maxSide) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((resolve, reject) => { const i = new Image(); i.onload = () => resolve(i); i.onerror = reject; i.src = url; });
+    const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+    const c = document.createElement('canvas');
+    c.width = Math.round(img.naturalWidth * k);
+    c.height = Math.round(img.naturalHeight * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    return await new Promise((resolve, reject) => c.toBlob(b => (b ? resolve(b) : reject(new Error('blob'))), 'image/jpeg', 0.82));
+  } finally { URL.revokeObjectURL(url); }
+}
+async function callOcr(file, type) {
+  const imageBase64 = await fileToBase64(await shrinkPhoto(file, 1600));
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), 30000);
+  try {
+    const resp = await fetch('/api/ocr', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ imageBase64, mimeType: 'image/jpeg', type }), signal: stop.signal });
+    if (!resp.ok) throw new Error('OCR ' + resp.status);
+    return await resp.json();
+  } finally { clearTimeout(timer); }
+}
+
+const blankInvoice = () => ({ recognized: false, supplierId: 'new_supplier', supplierName: '', num: '', printedTotal: 0, total: 0, payMode: 'debt', split: { cash: 0, bank: 0, owner: 0 }, lines: [], doc: null });
+const blankZ = () => ({ venueId: activeVenueId(), number: '', cash: 0, card: 0, tips: 0, tipsPaid: false, doc: null });
+const invoiceDiffText = (diff, calc) => (diff ? `Рядки дають ${fmt(calc)}, різниця ${fmt(diff)}. Перевірте` : `Рядки сходяться: ${fmt(calc)} ✓`);
+const invoiceRestText = (sc) => {
+  const rest = sc.total - sc.split.cash - sc.split.bank - sc.split.owner;
+  return rest < 0 ? `Оплачено на ${fmt(-rest)} більше, ніж у накладній` : (rest ? `Залишок у борг: ${fmt(rest)}` : 'Оплачено повністю');
+};
+// Оновлюємо лише підписи, щоб клавіатура телефона не закривалася на кожній цифрі.
+function updateInvoiceTotals() {
+  const sc = ui.invoiceScan;
+  const calc = sc.lines.reduce((a, l) => a + Math.round(l.qty * l.price), 0);
+  const d = document.getElementById('inv-diff'), r = document.getElementById('inv-rest');
+  if (d) { d.textContent = invoiceDiffText(sc.total - calc, calc); d.className = 'badge ' + (sc.total !== calc ? 'badge-amber' : 'badge-emerald'); }
+  if (r) r.textContent = invoiceRestText(sc);
+  document.getElementById('inv-save').textContent = `Зберегти (${fmt(sc.total)})`;
+}
+function updateZTotal() {
+  const z = ui.zScan;
+  document.getElementById('z-save').textContent = `Зарахувати виручку (${fmt(z.cash + z.card - z.tips)})`;
+}
+function renderFifoList() {
+  const plan = previewFifo(fifoModalState.supId, fifoModalState.amount);
+  return Ledger.invoices(state, fifoModalState.supId).map((inv, idx) => {
+    const owe = inv.total - inv.paid;
+    const take = plan.find(p => p.invoiceId === inv.id);
+    return `
+      <div style="background:var(--bg-subtle); padding:10px 12px; border-radius:12px; border:1px solid ${take ? 'var(--accent-border)' : 'transparent'};">
+        <div class="row-between" style="font-size:12.5px;">
+          <strong>#${idx + 1} ${esc(inv.num)} <span style="font-weight:400; color:var(--text-muted);">(${dayLabel(inv.date)})</span></strong>
+          <strong class="tabular" style="color:${owe === 0 ? 'var(--emerald)' : 'var(--text-main)'}">${owe === 0 ? 'Закрито ✓' : fmt(owe)}</strong>
+        </div>
+        <div class="progress-track"><div class="progress-fill" style="width:${Math.round((inv.paid / inv.total) * 100)}%; background:${owe === 0 ? 'var(--emerald)' : 'var(--accent)'};"></div></div>
+        <div class="row-between label-xxs"><span>${dueLabel(inv)}</span>${take ? `<span style="color:var(--accent); font-weight:600;">Спишеться: ${fmt(-take.take)}</span>` : `<span>Сума: ${fmt(inv.total)}</span>`}</div>
+      </div>`;
+  }).join('');
+}
+function updateFifo() {
+  document.getElementById('fifo-list').innerHTML = renderFifoList();
+  document.getElementById('fifo-pay').textContent = `Оплатити ${fmt(Math.min(supDebt({ id: fifoModalState.supId }), fifoModalState.amount))}`;
+}
+const isOverdue = (inv) => inv.total > inv.paid && !!inv.due_date && inv.due_date < Ledger.currentDate(state, activeVenueId());
+const dueLabel = (inv) => (inv.total <= inv.paid ? 'Сплачено' : (!inv.due_date ? 'Без строку' : (isOverdue(inv) ? 'Прострочено, до ' : 'До ') + inv.due_date.slice(8) + '.' + inv.due_date.slice(5, 7)));
+
+// --- Демо-облік живе в окремому сховищі й ніколи не змішується зі справжнім ---
+function createDemoState() {
+  const s = createInitialState();
+  const H = 36e5, now = Date.now(), at = (days, hour) => new Date(now - days * 24 * H - hour * H);
+  const tz = s.venues.main.timezone;
+  s.venues.main.name = 'Кав’ярня • Центр';
+  const sup = (name, aliases) => { const x = { id: Ledger.uuid(), venueId: 'main', name, aliases }; s.suppliers.push(x); return x; };
+  const kava = sup('Кава Оптом', ['кава', 'каву', 'зерно']), milk = sup('Молоко Ферма', ['молок', 'вершк']);
+  const today = Ledger.businessDate(new Date(now), tz);
+  const staff = (name, role, rate, on) => { const x = { id: Ledger.uuid(), venueId: 'main', name, aliases: [], role, rate, checkIn: on ? new Date(now).toISOString() : null, checkOut: null }; s.staff.push(x); return x; };
+  staff('Олена', 'Старший бариста', 145000, true); staff('Максим', 'Бариста', 120000, false);
+  const cook = staff('Дмитро', 'Кухар', 165000, true);
+  const post = (t, tag, amount, channel, note, category, cp, doc) => Ledger.post(s, {
+    ...Ledger.entry(tag, amount, channel, 'business', cp && cp.id), tag, venue_id: 'main', note, category, counterparty_id: cp ? cp.id : null, counterparty: cp ? cp.name : '', document: doc || null
+  }, t);
+  const bill = (number, due) => ({ id: Ledger.uuid(), sha256: null, number, currency: 'UAH', total_minor: null, due_date: Ledger.addDays(today, due) });
+  const days = [[9200, 10000, 3400], [10100, 11400, 5200], [8700, 10200, 2500], [11200, 12200, 6100], [14100, 14800, 4800], [15300, 15900, 7600]];
+  Ledger.openShift(s, 'main', 200000, at(6, 6));
+  days.forEach(([cash, card, out], i) => {
+    const d = 6 - i;
+    if (i) Ledger.openShift(s, 'main', Ledger.balance(s, 'cash', 'main'), at(d, 6));
+    post(at(d, 4), 'expense', out * 100, 'cash', 'Закупівля на кухню', 'Продукти');
+    if (i === 1) post(at(d, 4), 'new_debt', 240000, '', 'Кава Оптом • КО-884', 'Накладна', kava, bill('КО-884', -1));
+    if (i === 4) post(at(d, 4), 'new_debt', 340000, '', 'Молоко Ферма • МФ-402', 'Накладна', milk, bill('МФ-402', 4));
+    post(at(d, 3), 'income', cash * 100, 'cash', 'Виручка готівкою', 'Виручка');
+    post(at(d, 3), 'income', card * 100, 'card', 'Виручка термінал', 'Виручка');
+    const c = Ledger.balance(s, 'cash', 'main') - [0, 2200, 0, -400, 0, 1700][i];
+    Ledger.closeShift(s, 'main', c, c - 200000, at(d, 2.9));
+  });
+  Ledger.openShift(s, 'main', 200000, new Date(now - 60000));
+  const t = new Date(now);
+  post(t, 'expense', 145050, 'cash', 'Лимони та сир на кухню', 'Продукти');
+  post(t, 'staff_advance', 50000, 'cash', 'Аванс: Дмитро', 'Аванс персоналу', cook);
+  post(t, 'income', 380000, 'delivery', 'Glovo, очікуємо виплату', 'Виручка');
+  post(t, 'income', 980000, 'cash', 'Виручка готівкою', 'Виручка');
+  post(t, 'income', 1420000, 'card', 'Виручка термінал', 'Виручка');
+  return s;
 }
 
 function createInitialState() {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   return {
-    theme: 'light',
-    tab: 'kasa',
-    venue: 'center',
-    txFilter: 'all',
-    chartPeriod: 7,
-    searchOpen: false,
-    searchQuery: '',
-    selectedChartDay: 6,
-
-    dayClosed: { center: false, park: false },
-    posLevels: { center: 1, park: 0 },
-    importedExternalIds: ['poster_412_20261222', 'poster_198_20261222'],
-    offlineQueue: [],
-
-    modules: {
-      shifts: true,
-      priceControl: true
-    },
-
-    venues: {
-      center: { id: 'center', name: 'Кав’ярня • Центр', cash: 18450, card: 32600 },
-      park: { id: 'park', name: 'Бістро • Парк', cash: 24900, card: 41200 }
-    },
-
-    chartData: {
-      center: [
-        { day: 'Пн', in: 19200, out: 8400 },
-        { day: 'Вт', in: 21500, out: 11200 },
-        { day: 'Ср', in: 18900, out: 6500 },
-        { day: 'Чт', in: 23400, out: 14100 },
-        { day: 'Пт', in: 28900, out: 12800 },
-        { day: 'Сб', in: 31200, out: 15600 },
-        { day: 'Сьог', in: 24800, out: 5450 }
-      ],
-      park: [
-        { day: 'Пн', in: 26400, out: 12100 },
-        { day: 'Вт', in: 28100, out: 14500 },
-        { day: 'Ср', in: 24700, out: 9800 },
-        { day: 'Чт', in: 29500, out: 16200 },
-        { day: 'Пт', in: 36800, out: 18900 },
-        { day: 'Сб', in: 39400, out: 21100 },
-        { day: 'Сьог', in: 31200, out: 4800 }
-      ]
-    },
-
-    suppliers: [
-      {
-        id: 'sup-kava', venueId: 'center', name: 'Кава Оптом',
-        aliases: ['кава', 'каво', 'зерно', 'арабік', 'еспресо'],
-        priceAlert: '↑ Еспресо-зерно +10.2% (860 ₴/кг)',
-        invoices: [
-          { id: 'inv-k1', num: 'КО-884', date: '12 груд', due: 'Прострочено 3 дн', overdue: true, total: 2400, paid: 0 },
-          { id: 'inv-k2', num: 'КО-901', date: '18 груд', due: 'До п’ятниці', overdue: false, total: 3100, paid: 0 }
-        ]
-      },
-      {
-        id: 'sup-moloko', venueId: 'center', name: 'Молоко Ферма',
-        aliases: ['молок', 'вершк', 'ферм', 'сметан'],
-        priceAlert: null,
-        invoices: [
-          { id: 'inv-m1', num: 'МФ-391', date: '16 груд', due: 'Завтра', overdue: false, total: 2950, paid: 0 },
-          { id: 'inv-m2', num: 'МФ-402', date: '20 груд', due: 'В межах строку', overdue: false, total: 3400, paid: 0 }
-        ]
-      },
-      {
-        id: 'sup-myaso', venueId: 'park', name: 'М’ясо Трейд',
-        aliases: ['мяс', 'курк', 'стейк', 'ялович', 'свинин'],
-        priceAlert: '↑ Вирізка +8.5%',
-        invoices: [
-          { id: 'inv-mt1', num: 'МТ-114', date: '14 груд', due: 'Прострочено 2 дн', overdue: true, total: 6800, paid: 1000 },
-          { id: 'inv-mt2', num: 'МТ-129', date: '19 груд', due: 'В межах строку', overdue: false, total: 5400, paid: 0 }
-        ]
-      },
-      {
-        id: 'sup-ovochi', venueId: 'park', name: 'Овочі Ринок',
-        aliases: ['овоч', 'зелен', 'фрукт', 'базар', 'ринок', 'ринку'],
-        priceAlert: null,
-        invoices: [
-          { id: 'inv-ov1', num: 'ОР-052', date: '21 груд', due: 'В межах строку', overdue: false, total: 2150, paid: 0 }
-        ]
-      }
-    ],
-
-    staff: [
-      { id: 'st-olena', venueId: 'center', name: 'Олена', aliases: ['олен'], role: 'Старший бариста', status: 'on', checkIn: '08:02', accrued: 1450, advances: 0 },
-      { id: 'st-maksym', venueId: 'center', name: 'Максим', aliases: ['максим', 'макс'], role: 'Бариста', status: 'expected', checkIn: 'Очікується о 15:00', accrued: 0, advances: 0 },
-      { id: 'st-dmytro', venueId: 'center', name: 'Дмитро', aliases: ['дмитр', 'дім'], role: 'Кухар', status: 'on', checkIn: '08:15', accrued: 1650, advances: 500 },
-      { id: 'st-iryna', venueId: 'park', name: 'Ірина', aliases: ['ірин', 'ір'], role: 'Шеф-кухар', status: 'on', checkIn: '08:00', accrued: 2100, advances: 0 }
-    ],
-
-    openReplacements: [
-      { id: 'rep-1', venueId: 'center', role: 'Мийниця на вечір', time: 'Сьогодні, 18:00–22:00', rate: 1100, acceptedBy: null }
-    ],
-
-    transactions: [
-      {
-        id: 'tx-1', venueId: 'center', date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: '19:40',
-        type: 'income', amount: 24800, method: 'card', channel: 'card', funding: 'cash_drawer',
-        counterparty: 'Виторг зміни #412', counterpartyId: 'pos_center',
-        category: 'Виручка POS', source: 'pos_api', externalId: 'poster_412_20261222',
-        comment: 'Автосинхронізація термінал + готівка'
-      },
-      {
-        id: 'tx-del', venueId: 'center', date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: '18:05',
-        type: 'income', amount: 3800, method: 'card', channel: 'delivery', settlement: 'pending', funding: 'cash_drawer',
-        counterparty: 'Glovo виплата', counterpartyId: 'glovo_center',
-        category: 'Доставка', source: 'delivery', externalId: 'glovo_1805',
-        comment: 'Glovo очікує зарахування на рахунок'
-      },
-      {
-        id: 'tx-2', venueId: 'center', date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: '14:15',
-        type: 'expense', amount: -1450, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-        counterparty: 'Закупівля • Продукти', counterpartyId: 'cp_products',
-        category: 'Продукти', source: 'voice', externalId: 'voice_1415_ua',
-        comment: 'Лимони та сир на кухню'
-      },
-      {
-        id: 'tx-3', venueId: 'center', date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: '12:05',
-        type: 'staff_advance', amount: -500, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-        counterparty: 'Дмитро (Кухар)', counterpartyId: 'st-dmytro',
-        category: 'Аванс персоналу', source: 'shifts_module', externalId: 'shift_adv_1205',
-        comment: 'Аванс із живої каси'
-      },
-      {
-        id: 'tx-4', venueId: 'center', date: isoDaysAgo(1), dateGroup: 'Вчора', time: '18:20',
-        type: 'expense', amount: -3500, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-        counterparty: 'Закупівля • Господарчі', counterpartyId: 'cp_household',
-        category: 'Господарчі', source: 'invoice_photo', externalId: 'inv_ocr_8831',
-        comment: 'Стакани та серветки #8831'
-      },
-      {
-        id: 'tx-5', venueId: 'park', date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: '19:30',
-        type: 'income', amount: 31200, method: 'card', channel: 'card', funding: 'cash_drawer',
-        counterparty: 'Виторг зміни #198', counterpartyId: 'pos_park',
-        category: 'Виручка POS', source: 'pos_api', externalId: 'poster_198_20261222',
-        comment: 'Зміна #198'
-      },
-      {
-        id: 'tx-6', venueId: 'park', date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: '11:10',
-        type: 'debt_payment', amount: -1000, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-        counterparty: 'М’ясо Трейд', counterpartyId: 'sup-myaso',
-        category: 'Погашення FIFO', source: 'voice', externalId: 'fifo_1110_mt',
-        comment: 'Часткова оплата накладної МТ-114',
-        fifoAllocations: [{ invoiceId: 'inv-mt1', num: 'МТ-114', amount: 1000 }]
-      }
-    ]
+    schema_version: Ledger.SCHEMA_VERSION,
+    workspace_id: Ledger.uuid(), device_id: Ledger.uuid(), base_currency: 'UAH', seq: 0, last_backup_at: null,
+    theme: 'light', tab: 'kasa', venue: 'main', txFilter: 'all', chartPeriod: 7, searchOpen: false, searchQuery: '', selectedChartDay: 6,
+    modules: { shifts: true, priceControl: true },
+    venues: { main: { id: 'main', name: 'Мій заклад', timezone: tz } },
+    suppliers: [], staff: [], openReplacements: [], operations: [], shifts: []
   };
 }
 
 let state = loadState();
 function loadState() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
+  let raw = null;
+  try { raw = localStorage.getItem(storageKey()); } catch (e) { loadProblem = 'Браузер не дає доступу до сховища. Записи не збережуться.'; }
+  if (raw) {
+    try {
       const parsed = JSON.parse(raw);
-      if (!parsed.offlineQueue) parsed.offlineQueue = [];
-      if (!parsed.chartPeriod) parsed.chartPeriod = 7;
-      if (Array.isArray(parsed.transactions)) {
-        parsed.transactions.forEach(tx => {
-          if (!tx.channel) tx.channel = tx.method || 'cash';
-          if (!tx.funding) tx.funding = 'cash_drawer';
-          if (!tx.date) tx.date = tx.dateGroup === 'Вчора' ? isoDaysAgo(1) : isoDaysAgo(0);
-        });
-      }
-      return parsed;
+      const problem = parsed.schema_version === Ledger.SCHEMA_VERSION ? Ledger.verify(parsed) : 'Невідома версія даних';
+      if (!problem) return parsed;
+      throw new Error(problem);
+    } catch (e) {
+      // Пошкоджені дані не губимо і не підміняємо: відкладаємо копію.
+      try {
+        localStorage.setItem(storageKey() + '_damaged_' + Date.now(), raw);
+        loadProblem = 'Дані пошкоджені. Копію відкладено, відновіть облік із JSON у «Зв’язках».';
+      } catch (e2) { loadProblem = 'Дані пошкоджені, копію зробити не вдалося. Нічого не записуйте.'; saveBlocked = true; }
     }
-  } catch (e) {}
-  return createInitialState();
+  }
+  return demoMode ? createDemoState() : createInitialState();
 }
 function saveState() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+  if (saveBlocked) return false;
+  try { localStorage.setItem(storageKey(), JSON.stringify(state)); return true; } catch (e) { return false; }
 }
 function resetDemo() {
-  localStorage.removeItem(STORAGE_KEY);
-  state = createInitialState();
+  if (!demoMode) { toggleDemo(); return; }
+  state = createDemoState();
+  saveState();
   render();
-  toast('Демо-дані скинуто до початкового стану ✓');
+  toast('Демо-дані оновлено ✓');
 }
 
 const ui = {
@@ -325,141 +476,97 @@ const ui = {
   voiceListening: false,
   voiceFallbackHint: '',
   voiceText: '',
-  voiceParsed: null,
   voiceBatch: [],
-  voiceShowJson: false,
   invoicePhotoUrl: null,
   invoiceScan: null,
   invoiceLoading: false,
   zPhotoUrl: null,
-  zScan: null
+  zScan: null,
+  zLoading: false,
+  count: null
 };
 
 // =========================================================================
 // 3. УТИЛІТИ, РАДАР ПЕРЕПЛАТ ТА FIFO
 // =========================================================================
-const fmt = (n) => {
-  const sign = n < 0 ? '-' : '';
-  return sign + Math.abs(Math.round(n)).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + ' ₴';
+// Приймає суму в мінорних одиницях. Копійки показує, лише коли вони є.
+const fmt = (minor) => {
+  const abs = Math.abs(minor), cents = abs % 100;
+  return (minor < 0 ? '-' : '') + Math.trunc(abs / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + (cents ? ',' + String(cents).padStart(2, '0') : '') + ' ' + cur();
 };
 const activeVenueId = () => state.venue === 'all' ? Object.keys(state.venues)[0] : state.venue;
-const nowTime = () => {
-  const d = new Date();
-  return d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0');
-};
 const normUk = (s) => (s || '').toLowerCase().replace(/[’'`ʼ]/g, '').trim();
 const capitalize = (s) => s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
 
 const getSuppliers = () => state.venue === 'all' ? state.suppliers : state.suppliers.filter(s => s.venueId === state.venue);
 const getStaff = () => state.venue === 'all' ? state.staff : state.staff.filter(s => s.venueId === state.venue);
 const getReplacements = () => state.venue === 'all' ? state.openReplacements : state.openReplacements.filter(r => r.venueId === state.venue);
-const supDebt = (s) => s.invoices.reduce((a, inv) => a + Math.max(0, inv.total - inv.paid), 0);
-const supOverdue = (s) => s.invoices.reduce((a, inv) => a + (inv.overdue ? Math.max(0, inv.total - inv.paid) : 0), 0);
+const supDebt = (s) => Math.max(0, -Ledger.balance(state, 'supplier:' + s.id));
+const supOverdue = (s) => Ledger.invoices(state, s.id).filter(isOverdue).reduce((a, i) => a + i.total - i.paid, 0);
 
-function computeOverpayAlert(tx) {
-  if (!state.modules.priceControl || !tx.unitPrice || !tx.comment) return null;
-  const key = normUk(tx.comment);
-  const prev = state.transactions
-    .filter(x => x.id !== tx.id && x.unitPrice && normUk(x.comment) === key && (x.date || '') <= (tx.date || ''))
-    .sort((a, b) => (b.date || '').localeCompare(a.date || ''))[0];
-  if (!prev || prev.unitPrice <= 0) return null;
-  const pct = Math.round(((tx.unitPrice - prev.unitPrice) / prev.unitPrice) * 100);
-  if (pct >= 10) return `+${pct}% (${tx.unitPrice} vs ${prev.unitPrice} ₴/${tx.unit || 'шт'})`;
-  return null;
+function computeOverpayAlert(op) {
+  const price = op.item && op.item.unit_price_minor;
+  if (!state.modules.priceControl || !price || !op.note) return null;
+  const key = normUk(op.note);
+  const prev = state.operations
+    .filter(x => x.local_seq < op.local_seq && x.item && x.item.unit_price_minor && x.item.unit === op.item.unit && x.kind !== 'reversal' && normUk(x.note) === key && !Ledger.reversedBy(state, x.id))
+    .pop();
+  if (!prev) return null;
+  const was = prev.item.unit_price_minor;
+  const pct = Math.round(((price - was) / was) * 100);
+  return pct >= 10 ? `+${pct}% (${fmt(price)} vs ${fmt(was)}/${op.item.unit || 'шт'})` : null;
 }
 
-function calcWallet(venueScope = state.venue) {
-  const vs = venueScope === 'all' ? Object.values(state.venues) : [state.venues[venueScope]].filter(Boolean);
-  const cash = vs.reduce((a, v) => a + v.cash, 0);
-  const card = vs.reduce((a, v) => a + v.card, 0);
-  const sups = venueScope === 'all' ? state.suppliers : state.suppliers.filter(s => s.venueId === venueScope);
-  const totalDebt = sups.reduce((a, s) => a + supDebt(s), 0);
-  const overdueDebt = sups.reduce((a, s) => a + supOverdue(s), 0);
-  const priceAlerts = sups.filter(s => s.priceAlert).length;
-
-  const scopedTxs = venueScope === 'all' ? state.transactions : state.transactions.filter(t => t.venueId === venueScope);
-  const todayTxs = scopedTxs.filter(t => t.dateGroup === 'Сьогодні');
-  const todayRev = todayTxs.filter(t => t.amount > 0).reduce((a, t) => a + t.amount, 0);
-  const todayOffPos = todayTxs.filter(t => t.amount < 0 && t.funding !== 'personal').reduce((a, t) => a + Math.abs(t.amount), 0);
-  const personalSpent = scopedTxs.filter(t => t.amount < 0 && t.funding === 'personal').reduce((a, t) => a + Math.abs(t.amount), 0);
-  const staffAdvances = todayTxs.filter(t => t.type === 'staff_advance').reduce((a, t) => a + Math.abs(t.amount), 0);
-  const deliveryPending = scopedTxs.filter(t => t.channel === 'delivery' && t.settlement === 'pending').reduce((a, t) => a + Math.max(0, t.amount), 0);
-  const unknownCount = scopedTxs.filter(t => (t.channel || 'unknown') === 'unknown').length;
-
-  return { cash, card, totalDebt, overdueDebt, priceAlerts, todayRev, todayOffPos, personalSpent, staffAdvances, deliveryPending, unknownCount };
+function calcWallet(scope = state.venue) {
+  const venueId = scope === 'all' ? null : scope;
+  const ids = venueId ? [venueId] : Object.keys(state.venues);
+  const bal = (a) => Ledger.balance(state, a, venueId);
+  const day = { revenue: 0, expense: 0 };
+  let advances = 0;
+  for (const id of ids) {
+    const d = Ledger.currentDate(state, id);
+    const t = Ledger.totals(state, { venueId: id, from: d, to: d });
+    day.revenue += t.revenue; day.expense += t.expense;
+    advances += -state.operations.filter(o => o.venue_id === id && o.business_date === d && o.tag === 'staff_advance').reduce((a, o) => a + o.pnl_minor, 0);
+  }
+  const sups = venueId ? state.suppliers.filter(s => s.venueId === venueId) : state.suppliers;
+  return {
+    cash: bal('cash'), totalDebt: sups.reduce((a, s) => a + supDebt(s), 0), overdueDebt: sups.reduce((a, s) => a + supOverdue(s), 0),
+    priceAlerts: state.modules.priceControl ? listOps(venueId).filter(o => computeOverpayAlert(o)).length : 0,
+    todayRev: day.revenue, todayOffPos: day.expense, staffAdvances: advances, owner: bal('owner'), deliveryPending: bal('delivery_pending'),
+    cardPending: bal('card_pending'), tips: -bal('tips'),
+    unknownCount: listOps(venueId).filter(o => !Ledger.reversedBy(state, o.id) && opChannel(o) === 'unknown').length
+  };
 }
 
 function previewFifo(supplierId, amount) {
-  const sup = state.suppliers.find(s => s.id === supplierId);
-  if (!sup || !amount || amount <= 0) return [];
-  let left = amount;
+  let left = amount > 0 ? amount : 0;
   const plan = [];
-  for (const inv of sup.invoices) {
-    if (left <= 0) break;
-    const owe = inv.total - inv.paid;
-    if (owe > 0) {
-      const take = Math.min(owe, left);
-      plan.push({ invoiceId: inv.id, num: inv.num, date: inv.date, take, willClose: take >= owe, remainingAfter: owe - take });
-      left -= take;
-    }
+  for (const inv of Ledger.invoices(state, supplierId)) {
+    const take = Math.min(inv.total - inv.paid, left);
+    if (take > 0) plan.push({ invoiceId: inv.id, num: inv.num, take });
+    left -= take;
   }
   return plan;
 }
 
-function executeFifoPayment(supplierId, amount, method, source = 'voice', comment = '', channel = null, funding = 'cash_drawer') {
+function executeFifoPayment(supplierId, amount, channel) {
   const sup = state.suppliers.find(s => s.id === supplierId);
-  if (!sup || amount <= 0) return;
-  const plan = previewFifo(supplierId, amount);
-  const actualPaid = plan.reduce((a, p) => a + p.take, 0);
-  if (actualPaid <= 0) {
-    toast(`У «${sup.name}» немає відкритих боргів`);
-    return;
-  }
-
-  plan.forEach(p => {
-    const inv = sup.invoices.find(i => i.id === p.invoiceId);
-    if (inv) {
-      inv.paid += p.take;
-      if (inv.paid >= inv.total) inv.overdue = false;
-    }
-  });
-
-  const ch = channel || method || 'cash';
-  if (funding !== 'personal') {
-    if (ch === 'cash') state.venues[sup.venueId].cash -= actualPaid;
-    else if (ch === 'card') state.venues[sup.venueId].card -= actualPaid;
-  }
-
-  const txId = 'tx-' + Date.now();
-  state.transactions.unshift({
-    id: txId,
-    venueId: sup.venueId,
-    date: isoDaysAgo(0),
-    dateGroup: 'Сьогодні',
-    time: nowTime(),
-    type: 'debt_payment',
-    amount: -actualPaid,
-    method: ch === 'cash' ? 'cash' : 'card',
-    channel: ch,
-    funding,
-    counterparty: sup.name,
-    counterpartyId: sup.id,
-    category: 'Погашення FIFO',
-    source,
-    externalId: 'fifo_' + Date.now().toString().slice(-6),
-    comment: comment || `Погашено: ${plan.map(p => p.num).join(', ')}`,
-    fifoAllocations: plan.map(p => ({ invoiceId: p.invoiceId, num: p.num, amount: p.take }))
-  });
-  if (!navigator.onLine) state.offlineQueue.push(txId);
-
-  saveState();
-  render();
-  toast(`Погашено ${fmt(actualPaid)} по FIFO (${sup.name}) ✓`);
+  const pay = Math.min(amount, supDebt(sup));
+  if (!sup || !(pay > 0)) { toast('Введіть суму оплати'); return; }
+  const nums = previewFifo(supplierId, pay).map(p => p.num).join(', ');
+  const ok = mutate(() => Ledger.post(state, {
+    ...Ledger.entry('debt_payment', pay, channel, 'business', sup.id), tag: 'debt_payment', venue_id: sup.venueId,
+    counterparty_id: sup.id, counterparty: sup.name, category: 'Погашення боргу', note: `Оплата: ${nums}`
+  }));
+  if (!ok) return;
+  closeModal(); render();
+  toast(`Погашено ${fmt(pay)} (${sup.name}) ✓`);
 }
 
 function toast(msg) {
   const host = document.getElementById('toast-host');
-  host.innerHTML = `<div class="toast"><span style="width:7px;height:7px;border-radius:50%;background:#F59E0B;flex-shrink:0;"></span><span>${msg}</span></div>`;
+  host.innerHTML = `<div class="toast"><span style="width:7px;height:7px;border-radius:50%;background:#F59E0B;flex-shrink:0;"></span><span>${esc(msg)}</span></div>`;
   clearTimeout(window._toastTimer);
   window._toastTimer = setTimeout(() => { host.innerHTML = ''; }, 2800);
 }
@@ -471,26 +578,18 @@ function syncVenueDropdown() {
   const sel = document.getElementById('venue-select');
   if (!sel) return;
   const venueList = Object.values(state.venues);
-  sel.innerHTML = venueList.map(v => `<option value="${v.id}">${v.name}</option>`).join('') +
+  sel.innerHTML = venueList.map(v => `<option value="${v.id}">${esc(v.name)}</option>`).join('') +
     `<option value="all">Усі точки (${venueList.length})</option>`;
   sel.value = state.venue;
 }
 
-function buildMonthBuckets(txs) {
-  const days = [];
-  for (let i = 29; i >= 0; i--) days.push(isoDaysAgo(i));
+function buildMonthBuckets() {
+  const today = scopeDate();
   const buckets = [];
-  for (let i = 0; i < days.length; i += 6) {
-    const chunk = days.slice(i, i + 6);
-    const lbl = chunk[0].slice(8, 10) + '–' + chunk[chunk.length - 1].slice(8, 10);
-    let sumIn = 0, sumOut = 0;
-    for (const tx of txs) {
-      if (chunk.includes(tx.date)) {
-        if (tx.amount > 0) sumIn += tx.amount;
-        else sumOut += Math.abs(tx.amount);
-      }
-    }
-    buckets.push({ day: lbl, in: sumIn, out: sumOut });
+  for (let i = 29; i >= 0; i -= 6) {
+    const from = Ledger.addDays(today, -i), to = Ledger.addDays(today, -i + 5);
+    const t = Ledger.totals(state, { venueId: scopeVenue(), from, to });
+    buckets.push({ day: from.slice(8) + '–' + to.slice(8), in: t.revenue, out: t.expense, adj: t.adjustment });
   }
   return buckets;
 }
@@ -498,75 +597,31 @@ function buildMonthBuckets(txs) {
 function viewKasa() {
   const w = calcWallet();
   const vId = activeVenueId();
-  const allScopedTxs = state.venue === 'all' ? state.transactions : state.transactions.filter(t => t.venueId === state.venue);
-
-  let chart = [];
-  if (state.chartPeriod === 30) {
-    chart = buildMonthBuckets(allScopedTxs);
-  } else {
-    const vs = state.venue === 'all' ? Object.keys(state.venues) : [vId];
-    chart = (state.chartData[vs[0]] || state.chartData.center).map((c, i) => {
-      let sumIn = 0, sumOut = 0;
-      vs.forEach(id => {
-        const arr = state.chartData[id] || state.chartData.center;
-        if (arr[i]) { sumIn += arr[i].in; sumOut += arr[i].out; }
-      });
-      return { day: c.day, in: sumIn, out: sumOut };
-    });
-  }
-
+  const today = scopeDate();
+  const month = state.chartPeriod === 30;
+  const chart = month ? buildMonthBuckets() : [6, 5, 4, 3, 2, 1, 0].map(i => {
+    const d = Ledger.addDays(today, -i);
+    const t = Ledger.totals(state, { venueId: scopeVenue(), from: d, to: d });
+    return { day: i ? weekday(d) : 'Сьог', in: t.revenue, out: t.expense, adj: t.adjustment };
+  });
   if (state.selectedChartDay >= chart.length) state.selectedChartDay = chart.length - 1;
   const maxVal = Math.max(...chart.map(d => Math.max(d.in, d.out)), 1);
-  const selDay = chart[state.selectedChartDay] || chart[chart.length - 1];
-
-  let txs = allScopedTxs.slice();
-  if (state.txFilter === 'expense') txs = txs.filter(t => t.type === 'expense' || t.type === 'owner_draw');
-  else if (state.txFilter === 'debt') txs = txs.filter(t => t.type === 'debt_payment');
-  else if (state.txFilter === 'income') txs = txs.filter(t => t.type === 'income');
-  else if (state.txFilter === 'advance') txs = txs.filter(t => t.type === 'staff_advance');
-  else if (state.txFilter === 'unknown') txs = txs.filter(t => (t.channel || 'unknown') === 'unknown');
-
-  if (state.searchQuery.trim()) {
-    const q = normUk(state.searchQuery);
-    txs = txs.filter(t => normUk(t.counterparty).includes(q) || normUk(t.category).includes(q) || normUk(t.comment).includes(q));
-  }
-
-  const posLvl = state.posLevels[vId] ?? 0;
-  const posBadge = state.venue === 'all' ? 'Зведено' : (posLvl === 0 ? 'Zero-API' : (posLvl === 1 ? 'Poster API' : 'Full Sync'));
-
-  let worstVenueBanner = '';
-  if (state.venue === 'all') {
-    let worst = null;
-    for (const v of Object.values(state.venues)) {
-      const vw = calcWallet(v.id);
-      if (vw.overdueDebt > 0 || vw.totalDebt > 0) {
-        if (!worst || vw.overdueDebt > worst.overdueDebt || (vw.overdueDebt === worst.overdueDebt && vw.totalDebt > worst.totalDebt)) {
-          worst = { name: v.name, debt: vw.totalDebt, overdueDebt: vw.overdueDebt };
-        }
-      }
-    }
-    if (worst) {
-      worstVenueBanner = `
-        <div class="alert-strip">
-          <span>Увага: <strong>${worst.name}</strong> — борг ${fmt(worst.debt)}</span>
-          <button class="btn btn-accent btn-sm" onclick="switchTab('debts')">До боргів</button>
-        </div>
-      `;
-    }
-  }
-
-  const offlineBanner = (!navigator.onLine || (state.offlineQueue && state.offlineQueue.length > 0))
-    ? `<div class="alert-strip"><span>Офлайн-черга: події збережені локально</span><span class="badge badge-amber">${state.offlineQueue.length}</span></div>`
-    : '';
+  const selDay = chart[state.selectedChartDay];
+  const monthTotals = Ledger.totals(state, { venueId: scopeVenue(), from: today.slice(0, 7) + '-01', to: today.slice(0, 7) + '-31' });
+  const sh = Ledger.openShiftOf(state, vId);
+  const needsStart = !sh || !sh.opening_confirmed;
+  const stale = Ledger.isStale(state, vId);
+  const strips = [];
+  if (stale) strips.push(`<div class="alert-strip"><span>Зміну за ${dayLabel(sh.business_date, vId)} не закрито</span><button class="btn btn-accent btn-sm" onclick="openReconcileModal()">Порахувати касу</button></div>`);
+  else if (needsStart && state.venue !== 'all') strips.push(`<div class="alert-strip"><span>${lastCloseToday(vId) ? 'Зміну закрито' : 'Скільки зараз готівки в касі?'}</span><button class="btn btn-accent btn-sm" onclick="openReconcileModal()">${lastCloseToday(vId) ? 'Нова зміна' : 'Почати день'}</button></div>`);
 
   return `
-    ${offlineBanner}
-    ${worstVenueBanner}
+    ${strips.join('')}
 
     <section class="card card-hero">
       <div class="row-between">
         <span class="label-xs">Живий кеш у касі</span>
-        <span class="badge ${posLvl > 0 || state.venue === 'all' ? 'badge-emerald' : 'badge-amber'}">${posBadge}</span>
+        <span class="badge ${sh && !stale ? 'badge-emerald' : 'badge-neutral'}">${state.venue === 'all' ? 'Зведено' : (sh ? 'Зміна відкрита' : 'Зміна закрита')}</span>
       </div>
       <div class="hero-amount tabular">${fmt(w.cash)}</div>
       <div class="metrics-grid">
@@ -575,8 +630,8 @@ function viewKasa() {
           <span class="metric-val tabular" style="color:var(--emerald)">+${fmt(w.todayRev)}</span>
         </div>
         <div class="metric-cell bordered">
-          <span class="metric-label">Поза касою</span>
-          <span class="metric-val tabular">-${fmt(w.todayOffPos)}</span>
+          <span class="metric-label">Витрати сьог.</span>
+          <span class="metric-val tabular">${fmt(-w.todayOffPos)}</span>
         </div>
         <div class="metric-cell bordered" style="cursor:pointer;" onclick="switchTab('debts')">
           <span class="metric-label">Борги (FIFO)</span>
@@ -584,12 +639,14 @@ function viewKasa() {
         </div>
       </div>
       <div class="channel-strip">
-        <span class="badge badge-neutral">З особистих: ${fmt(w.personalSpent)}</span>
+        ${w.owner ? `<span class="badge badge-neutral">${w.owner < 0 ? 'Винні власнику' : 'У власника'}: ${fmt(Math.abs(w.owner))}</span>` : ''}
+        ${w.cardPending > 0 ? `<span class="badge badge-neutral">Термінал очікує: ${fmt(w.cardPending)}</span>` : ''}
+        ${w.tips > 0 ? `<span class="badge badge-amber">Чайові до видачі: ${fmt(w.tips)}</span>` : ''}
         ${w.deliveryPending > 0 ? `<span class="badge badge-amber">Доставка очікує: ${fmt(w.deliveryPending)}</span>` : ''}
         ${w.unknownCount > 0 ? `<span class="badge badge-amber">Уточнити: ${w.unknownCount}</span>` : ''}
       </div>
       <div style="margin-top:12px;">
-        <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="openReconcileModal()">Звірка каси (10 сек)</button>
+        <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="openReconcileModal()">${needsStart ? 'Почати день' : 'Звірка каси'}</button>
       </div>
     </section>
 
@@ -602,19 +659,20 @@ function viewKasa() {
         </div>
       </div>
       <div class="label-xxs tabular" style="margin-top:6px;">
-        <strong>${selDay.day}:</strong> <span style="color:var(--emerald)">+${fmt(selDay.in)}</span> / <span style="color:var(--text-muted)">-${fmt(selDay.out)}</span>
+        <strong>${selDay.day}:</strong> <span style="color:var(--emerald)">+${fmt(selDay.in)}</span> / <span style="color:var(--text-muted)">${fmt(-selDay.out)}</span>${selDay.adj ? ` <span style="color:var(--accent)">• звірка ${fmt(selDay.adj)}</span>` : ''}
       </div>
       <div class="chart-bars ${state.chartPeriod === 30 ? 'month-mode' : ''}">
         ${chart.map((d, i) => `
           <div class="chart-col ${state.selectedChartDay === i ? 'selected' : ''}" onclick="state.selectedChartDay=${i}; render();">
             <div class="bar-pair">
-              <div class="bar in" style="height:${Math.max(6, Math.round((d.in / maxVal) * 48))}px;"></div>
-              <div class="bar out" style="height:${Math.max(4, Math.round((d.out / maxVal) * 48))}px;"></div>
+              <div class="bar in" style="height:${Math.max(2, Math.round((d.in / maxVal) * 48))}px;"></div>
+              <div class="bar out" style="height:${Math.max(2, Math.round((d.out / maxVal) * 48))}px;"></div>
             </div>
             <span class="chart-day">${d.day}</span>
           </div>
         `).join('')}
       </div>
+      ${month ? `<div class="label-xxs tabular" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">Цей місяць: виручка ${fmt(monthTotals.revenue)}, витрати ${fmt(-monthTotals.expense)}, постійні ${fmt(-monthTotals.fixed)}${monthTotals.adjustment ? `, звірка ${fmt(monthTotals.adjustment)}` : ''}. <strong>Результат за записами: ${fmt(monthTotals.result)}</strong></div>` : ''}
     </section>
 
     <div class="row-between">
@@ -633,33 +691,50 @@ function viewKasa() {
       </button>
     </div>
 
-    ${state.searchOpen ? `<input class="input-field" placeholder="Пошук по товару або контрагенту..." value="${state.searchQuery}" oninput="state.searchQuery=this.value; render();" autofocus />` : ''}
+    ${state.searchOpen ? `<input class="input-field" placeholder="Пошук по товару або контрагенту..." value="${esc(state.searchQuery)}" oninput="state.searchQuery=this.value; document.getElementById('tx-host').innerHTML=renderTxList();" autofocus />` : ''}
 
-    ${txs.length ? `<div class="tx-list">${txs.map(renderTxRow).join('')}</div>` : `
-      <div class="card" style="text-align:center; padding:24px;"><div class="label-xs">Операцій за цим фільтром не знайдено</div></div>
-    `}
+    <div id="tx-host">${renderTxList()}</div>
   `;
 }
 
-function renderTxRow(tx) {
-  const iconClass = tx.amount > 0 ? 'in' : (tx.type === 'debt_payment' ? 'debt' : '');
-  const chKey = tx.channel || tx.method || 'unknown';
-  const chLabel = CHANNELS[chKey]?.label || 'Уточнити';
-  const overpay = computeOverpayAlert(tx);
+function renderTxList() {
+  const f = state.txFilter;
+  let ops = listOps().slice().sort((a, b) => b.business_date.localeCompare(a.business_date) || b.local_seq - a.local_seq);
+  if (f === 'expense') ops = ops.filter(o => o.kind === 'expense' || o.tag === 'owner_draw');
+  else if (f === 'debt') ops = ops.filter(o => o.tag === 'debt_payment' || o.tag === 'new_debt');
+  else if (f === 'income') ops = ops.filter(o => o.kind === 'income' || o.kind === 'refund');
+  else if (f === 'advance') ops = ops.filter(o => o.tag === 'staff_advance');
+  else if (f === 'unknown') ops = ops.filter(o => opChannel(o) === 'unknown' && !Ledger.reversedBy(state, o.id));
+  const q = normUk(state.searchQuery);
+  if (q) ops = ops.filter(o => normUk(`${o.counterparty} ${o.category} ${o.note}`).includes(q));
+  const shown = ops.slice(0, 100);
+  if (!shown.length) return '<div class="card" style="text-align:center; padding:24px;"><div class="label-xs">Операцій за цим фільтром не знайдено</div></div>';
+  return `<div class="tx-list">${shown.map(renderTxRow).join('')}</div>${ops.length > 100 ? '<div class="label-xxs" style="text-align:center;">Показано останні 100. Решта є в CSV</div>' : ''}`;
+}
+
+function renderTxRow(op) {
+  const amount = opAmount(op);
+  const cancelled = !!Ledger.reversedBy(state, op.id);
+  const ch = opChannel(op);
+  const move = op.pnl_minor === 0;
+  const iconClass = move ? 'debt' : (amount > 0 ? 'in' : '');
+  const overpay = cancelled ? null : computeOverpayAlert(op);
+  const small = 'style="padding:1px 6px; font-size:10px;"';
   return `
-    <button class="tx-item" onclick="openTxModal('${tx.id}')">
-      <div class="tx-icon ${iconClass}">${tx.amount > 0 ? '↑' : (tx.type === 'debt_payment' ? '⇄' : '↓')}</div>
+    <button class="tx-item" ${cancelled ? 'style="opacity:.5;"' : ''} onclick="openTxModal('${op.id}')">
+      <div class="tx-icon ${iconClass}">${move ? '⇄' : (amount > 0 ? '↑' : '↓')}</div>
       <div class="tx-info">
-        <div class="tx-title">${tx.comment || tx.counterparty}</div>
+        <div class="tx-title">${esc(op.note || op.counterparty || op.category)}</div>
         <div class="tx-meta">
-          <span class="badge ${chKey === 'unknown' ? 'badge-amber' : 'badge-neutral'}" style="padding:1px 6px; font-size:10px;">${chLabel}</span>
-          ${tx.funding === 'personal' ? '<span class="badge badge-neutral" style="padding:1px 6px; font-size:10px;">З особистих</span>' : ''}
-          ${overpay ? `<span class="badge badge-amber" style="padding:1px 6px; font-size:10px;">⚠ ${overpay}</span>` : ''}
-          <span>• ${tx.time}</span>
+          ${cancelled ? `<span class="badge badge-neutral" ${small}>Скасовано</span>` : ''}
+          <span class="badge ${ch === 'unknown' ? 'badge-amber' : 'badge-neutral'}" ${small}>${opChannelLabel(op)}</span>
+          ${op.legs.some(l => l.account === 'owner') && op.kind === 'expense' ? `<span class="badge badge-neutral" ${small}>З особистих</span>` : ''}
+          ${overpay ? `<span class="badge badge-amber" ${small}>⚠ ${esc(overpay)}</span>` : ''}
+          <span>• ${dayLabel(op.business_date, op.venue_id)}, ${opTime(op)}</span>
         </div>
       </div>
-      <div class="tx-amount tabular" style="color:${tx.amount > 0 ? 'var(--emerald)' : 'var(--text-main)'}">
-        ${tx.amount > 0 ? '+' : ''}${fmt(tx.amount)}
+      <div class="tx-amount tabular" style="color:${amount > 0 && !move ? 'var(--emerald)' : 'var(--text-main)'}; ${cancelled ? 'text-decoration:line-through;' : ''}">
+        ${amount > 0 ? '+' : ''}${fmt(amount)}
       </div>
     </button>
   `;
@@ -694,16 +769,17 @@ function viewDebts() {
 
     ${sups.map(s => {
       const debt = supDebt(s);
-      const unpaidCount = s.invoices.filter(i => i.total > i.paid).length;
-      const oldest = s.invoices.find(i => i.total > i.paid);
+      const open = Ledger.invoices(state, s.id).filter(i => i.total > i.paid);
+      const unpaidCount = open.length;
+      const oldest = open[0];
       return `
         <section class="card" style="cursor:pointer; padding:14px;" onclick="openSupplierModal('${s.id}')">
           <div class="row-between">
             <div>
-              <div style="font-size:14.5px; font-weight:700;">${s.name}</div>
+              <div style="font-size:14.5px; font-weight:700;">${esc(s.name)}</div>
               <div class="row-gap" style="margin-top:5px; flex-wrap:wrap;">
                 ${oldest
-                  ? `<span class="badge ${oldest.overdue ? 'badge-danger' : 'badge-amber'}">${oldest.due}</span>`
+                  ? `<span class="badge ${isOverdue(oldest) ? 'badge-danger' : 'badge-amber'}">${dueLabel(oldest)}</span>`
                   : `<span class="badge badge-emerald">Закрито ✓</span>`
                 }
                 <span class="label-xxs">${unpaidCount} відкритих накл.</span>
@@ -714,11 +790,6 @@ function viewDebts() {
               <span class="label-xxs">FIFO оплата →</span>
             </div>
           </div>
-          ${state.modules.priceControl && s.priceAlert ? `
-            <div style="margin-top:10px; padding-top:8px; border-top:1px solid var(--border);">
-              <span class="badge badge-amber">${s.priceAlert}</span>
-            </div>
-          ` : ''}
         </section>
       `;
     }).join('')}
@@ -728,9 +799,9 @@ function viewDebts() {
 function viewShifts() {
   const list = getStaff();
   const reps = getReplacements();
-  const onShift = list.filter(s => s.status === 'on').length;
-  const totalAccrued = list.reduce((a, s) => a + s.accrued, 0);
-  const totalAdv = list.reduce((a, s) => a + s.advances, 0);
+  const onShift = list.filter(staffOn).length;
+  const totalAccrued = list.reduce((a, s) => a + staffAccrued(s), 0);
+  const totalAdv = list.reduce((a, s) => a + staffAdvances(s), 0);
 
   return `
     <section class="card card-hero">
@@ -750,24 +821,24 @@ function viewShifts() {
       </div>
     </section>
 
-    <span class="section-title">Команда на точці</span>
+    <div class="row-between"><span class="section-title">Команда на точці</span><button class="btn btn-sm btn-subtle" onclick="openAddStaffModal()">+ Додати</button></div>
     ${list.map(st => `
       <section class="card" style="padding:14px;">
         <div class="row-between" style="margin-bottom:10px;">
           <div>
-            <div style="font-size:14px; font-weight:700;">${st.name} <span style="font-weight:400; color:var(--text-muted);">• ${st.role}</span></div>
-            <div class="label-xxs" style="margin-top:3px; color:${st.status === 'on' ? 'var(--emerald)' : 'var(--text-muted)'};">
-              ${st.status === 'on' ? `● На зміні з ${st.checkIn}` : (st.status === 'closed' ? '✓ Зміна закрита' : `○ ${st.checkIn}`)}
+            <div style="font-size:14px; font-weight:700;">${esc(st.name)} <span style="font-weight:400; color:var(--text-muted);">• ${esc(st.role)}</span></div>
+            <div class="label-xxs" style="margin-top:3px; color:${staffOn(st) ? 'var(--emerald)' : 'var(--text-muted)'};">
+              ${staffOn(st) ? `● На зміні з ${Ledger.localParts(new Date(st.checkIn), state.venues[st.venueId].timezone).hm}` : (st.checkOut ? '✓ Зміна закрита' : '○ Не на зміні')}
             </div>
           </div>
           <div style="text-align:right;">
-            <div class="tabular" style="font-size:13.5px; font-weight:700;">${fmt(st.accrued)}</div>
-            ${st.advances > 0 ? `<div class="label-xxs tabular" style="color:var(--accent);">Аванс: ${fmt(st.advances)}</div>` : ''}
+            <div class="tabular" style="font-size:13.5px; font-weight:700;">${fmt(staffAccrued(st))}</div>
+            ${staffAdvances(st) > 0 ? `<div class="label-xxs tabular" style="color:var(--accent);">Аванс: ${fmt(staffAdvances(st))}</div>` : ''}
           </div>
         </div>
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;">
           <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="openQrModal('${st.id}')">
-            ${st.status === 'on' ? 'QR Чек-аут' : 'QR Чек-ін'}
+            ${staffOn(st) ? 'Чек-аут' : 'Чек-ін'}
           </button>
           <button class="btn btn-primary btn-sm" style="width:100%;" onclick="openAdvanceModal('${st.id}')">
             Видати аванс
@@ -786,14 +857,14 @@ function viewShifts() {
         <div class="row-between" style="margin-bottom:8px;">
           <div>
             <span class="badge ${r.acceptedBy ? 'badge-emerald' : 'badge-amber'}">${r.acceptedBy ? 'Заміну знайдено ✓' : 'Пошук заміни'}</span>
-            <div style="font-size:14px; font-weight:700; margin-top:5px;">${r.role}</div>
-            <div class="label-xs">${r.time}</div>
+            <div style="font-size:14px; font-weight:700; margin-top:5px;">${esc(r.role)}</div>
+            <div class="label-xs">${esc(r.time)}</div>
           </div>
           <strong class="tabular" style="font-size:15px;">${fmt(r.rate)}</strong>
         </div>
         ${r.acceptedBy
-          ? `<div class="label-xs" style="color:var(--emerald); font-weight:600;">Вийде: ${r.acceptedBy}</div>`
-          : `<button class="btn btn-primary" onclick="simulateAcceptReplacement('${r.id}')">Симулювати відгук заміни</button>`
+          ? `<div class="label-xs" style="color:var(--emerald); font-weight:600;">Вийде: ${esc(r.acceptedBy)}</div>`
+          : `<button class="btn btn-primary" onclick="markReplacementFound('${r.id}')">Заміну знайдено</button>`
         }
       </section>
     `).join('')}
@@ -802,38 +873,21 @@ function viewShifts() {
 
 function viewLinks() {
   const vId = activeVenueId();
-  const lvl = state.posLevels[vId] ?? 0;
-
   const isHttps = location.protocol === 'https:' || location.hostname === 'localhost';
   const hasSpeech = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
   const isStandalone = isStandaloneMode();
 
-  const levels = [
-    { id: 0, title: 'Zero-API (Фото Z-звіту)', desc: 'Працює з будь-якою касою світу без технічних інтеграцій.' },
-    { id: 1, title: 'Poster API (Read)', desc: 'Автоматично підтягує виручку та готівку з дедуплікацією по external_id.' },
-    { id: 2, title: 'Full Sync', desc: 'Відскановані в waard. накладні автоматично створюють прихід у POS.' }
-  ];
-
   return `
     <div class="row-between">
-      <span class="section-title">POS-підключення (${state.venues[vId].name})</span>
+      <span class="section-title">Заклади</span>
       <button class="btn btn-sm btn-primary" onclick="openAddVenueModal()">+ Додати заклад</button>
     </div>
     <div style="display:flex; flex-direction:column; gap:8px;">
-      ${levels.map(l => `
-        <div class="card" style="padding:13px; border-color:${lvl === l.id ? 'var(--accent)' : 'var(--border)'}; cursor:pointer;" onclick="setPosLevel(${l.id})">
-          <div class="row-between">
-            <strong style="font-size:13px;">${l.title}</strong>
-            <span class="badge ${lvl === l.id ? 'badge-amber' : 'badge-neutral'}">${lvl === l.id ? 'Активно' : 'Обрати'}</span>
-          </div>
-          <div class="label-xs" style="margin-top:4px;">${l.desc}</div>
-          ${lvl === l.id && l.id > 0 ? `
-            <button class="btn btn-primary btn-sm" style="margin-top:10px; width:100%;" onclick="event.stopPropagation(); syncPosNow();">
-              ↻ Синхронізувати POS
-            </button>
-          ` : ''}
-        </div>
-      `).join('')}
+      ${Object.values(state.venues).map(v => `
+        <div class="card" style="padding:13px; cursor:pointer;" onclick="openAddVenueModal('${v.id}')">
+          <div class="row-between"><strong style="font-size:13px;">${esc(v.name)}</strong><span class="badge badge-neutral">Змінити</span></div>
+          <div class="label-xs" style="margin-top:4px;">Виручка: фото Z-звіту, голос або текст. ${state.base_currency}, ${esc(v.timezone)}</div>
+        </div>`).join('')}
     </div>
 
     <span class="section-title">Модулі waard.</span>
@@ -841,7 +895,7 @@ function viewLinks() {
       <div class="row-between" style="padding:11px 0; border-bottom:1px solid var(--border);">
         <div>
           <div style="font-size:13px; font-weight:600;">Зміни і персонал</div>
-          <div class="label-xxs">QR-відмітки, заміни та аванси в касу</div>
+          <div class="label-xxs">Відмітки, заміни та аванси. На розрахунок каси не впливає</div>
         </div>
         <button class="toggle ${state.modules.shifts ? 'on' : ''}" onclick="toggleModule('shifts')"><div class="toggle-knob"></div></button>
       </div>
@@ -859,8 +913,10 @@ function viewLinks() {
       <div class="label-xxs" style="margin:3px 0 10px;">Управлінський реєстр операцій та відкритих боргів (не замінює податковий облік).</div>
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
         <button class="btn btn-primary btn-sm" style="width:100%;" onclick="downloadExport('csv')">Завантажити CSV</button>
-        <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="downloadExport('json')">Завантажити JSON</button>
+        <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="downloadExport('json')">Зберегти копію</button>
       </div>
+      <label class="btn btn-subtle btn-sm" style="width:100%; margin-top:8px;"><span>Відновити з копії</span><input type="file" accept="application/json,.json" style="display:none;" onchange="restoreBackup(event)" /></label>
+      <div class="label-xxs" style="margin-top:6px;">Фото документів у копію не входять: вони лишаються на цьому телефоні.</div>
     </section>
 
     <span class="section-title">Бренд-прев’ю waard.</span>
@@ -899,7 +955,7 @@ function viewLinks() {
           <span class="badge ${isStandalone ? 'badge-emerald' : 'badge-neutral'}">${isStandalone ? 'Встановлено ✓' : 'У браузері'}</span>
         </div>
       </div>
-      <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="resetDemo()">Скинути демо-дані</button>
+      <button class="btn btn-subtle btn-sm" style="width:100%;" onclick="toggleDemo()">${demoMode ? 'Вийти з демо' : 'Подивитися демо'}</button>
     </section>
   `;
 }
@@ -943,8 +999,8 @@ function renderSheet() {
   if (ui.sheetTab === 'voice') {
     const presets = [
       'Купив сало 250 готівкою, 2 кг помідорів по 80 карткою',
-      'Фріланс Таня 1200 з особистих',
-      'Таксі 180 грн',
+      'Виручка 5000 готівка, виручка 7200 термінал',
+      'розм 150 нал 412 терм 638,5 молоко 23 таксі 12 ост 527',
       'Оливки 1400 в борг'
     ];
     body.innerHTML = `
@@ -971,7 +1027,7 @@ function renderSheet() {
         </div>
       ` : ''}
 
-      <input id="voice-nlp-input" class="input-field" placeholder="Наприклад: сало 250 готівкою, помідори 2 кг по 80 карткою" value="${(ui.voiceText || '').replace(/"/g, '&quot;')}" oninput="onVoiceInputChange(this.value)" />
+      <input id="voice-nlp-input" class="input-field" placeholder="Наприклад: сало 250 готівкою, помідори 2 кг по 80 карткою" value="${esc(ui.voiceText)}" oninput="onVoiceInputChange(this.value)" />
 
       <div style="display:flex; flex-wrap:wrap; gap:6px;">
         ${presets.map(pr => `<button class="chip" style="font-size:11px;" onclick="triggerVoicePreset('${pr.replace(/'/g, "\\'")}')">«${pr}»</button>`).join('')}
@@ -987,22 +1043,22 @@ function renderSheet() {
         <span>${ui.invoiceLoading ? 'Розпізнаю накладну...' : 'Фото накладної (камера / галерея)'}</span>
         <input type="file" accept="image/*" style="display:none;" onchange="handleInvoicePhoto(event)" />
       </label>
-      <button class="btn btn-primary btn-sm" style="width:100%;" onclick="loadDemoInvoice()">Демо-скан (Помилка постачальника +300 ₴)</button>
+      ${demoMode ? '<button class="btn btn-primary btn-sm" style="width:100%;" onclick="loadDemoInvoice()">Демо-скан з помилкою постачальника</button>' : '<button class="btn btn-subtle btn-sm" style="width:100%;" onclick="ui.invoiceScan=blankInvoice(); renderSheet();">Ввести вручну</button>'}
       ${ui.invoicePhotoUrl ? `<img src="${ui.invoicePhotoUrl}" alt="Фото накладної" style="width:100%; max-height:130px; object-fit:cover; border-radius:12px; border:1px solid var(--border);" />` : ''}
-      ${ui.invoiceScan ? renderInvoiceScanEditor() : `<div class="label-xs" style="text-align:center; padding:10px;">Завантаж фото накладної (Gemini Vision через /api/ocr) або запусти демо-скан</div>`}
+      ${ui.invoiceScan ? renderInvoiceScanEditor() : `<div class="label-xs" style="text-align:center; padding:10px;">Сфотографуй накладну або введи суму вручну</div>`}
     `;
   } else {
     body.innerHTML = `
       <div style="display:flex; gap:8px;">
         <label class="btn btn-subtle btn-sm" style="flex:1;">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M14.5 4h-5L7 7H4a2 2 0 00-2 2v9a2 2 0 002 2h16a2 2 0 002-2V9a2 2 0 00-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
-          <span>Фото Z-звіту</span>
+          <span>${ui.zLoading ? 'Розпізнаю...' : 'Фото Z-звіту'}</span>
           <input type="file" accept="image/*" style="display:none;" onchange="handleZPhoto(event)" />
         </label>
-        <button class="btn btn-primary btn-sm" style="flex:1;" onclick="loadDemoZReport()">Демо Z-звіт</button>
+        ${demoMode ? '<button class="btn btn-primary btn-sm" style="flex:1;" onclick="loadDemoZReport()">Демо Z-звіт</button>' : '<button class="btn btn-subtle btn-sm" style="flex:1;" onclick="ui.zScan=blankZ(); renderSheet();">Ввести вручну</button>'}
       </div>
       ${ui.zPhotoUrl ? `<img src="${ui.zPhotoUrl}" alt="Z-звіт" style="width:100%; max-height:120px; object-fit:cover; border-radius:12px; border:1px solid var(--border);" />` : ''}
-      ${ui.zScan ? renderZScanPreview() : `<div class="label-xs" style="text-align:center; padding:14px;">Zero-API: фото Z-звіту із захистом від дубля за <code>external_id</code>.</div>`}
+      ${ui.zScan ? renderZScanPreview() : `<div class="label-xs" style="text-align:center; padding:14px;">Сфотографуй Z-звіт або введи цифри вручну. Той самий номер двічі не зарахується.</div>`}
     `;
   }
 }
@@ -1015,61 +1071,65 @@ function renderVoicePreviewOnly() {
 
   const opTypes = [
     { id: 'expense', label: 'Витрата' },
+    { id: 'income', label: 'Виручка' },
     { id: 'new_debt', label: 'В борг' },
-    { id: 'debt_payment', label: 'FIFO' },
+    { id: 'debt_payment', label: 'Борг' },
     { id: 'staff_advance', label: 'Аванс' },
-    { id: 'owner_draw', label: 'Собі' }
+    { id: 'refund', label: 'Повернення' },
+    { id: 'owner_draw', label: 'Собі' },
+    { id: 'owner_deposit', label: 'Вніс у касу' },
+    { id: 'collection', label: 'Інкасація' },
+    { id: 'payout', label: 'Виплата' },
+    { id: 'tips_payout', label: 'Чайові' }
   ];
 
-  const openDebtSuppliers = state.suppliers.filter(s => supDebt(s) > 0);
+  const openDebtSuppliers = getSuppliers().filter(s => supDebt(s) > 0);
   const keepCount = batch.filter(x => x.keep).length;
 
   host.innerHTML = `
     <div style="display:flex; flex-direction:column; gap:8px;">
-      ${batch.map((p, idx) => `
-        <div class="batch-card ${p.missingAmount || !p.amount ? 'needs-fix' : ''}">
+      ${batch.map((p, idx) => {
+        const count = p.type === 'cash_count' || p.type === 'opening_count';
+        const fix = !p.amount && !count;
+        return `
+        <div class="batch-card ${fix || p.check ? 'needs-fix' : ''}">
           <div class="row-between">
             <label style="display:flex; align-items:center; gap:7px; font-weight:700; font-size:13px;">
               <input type="checkbox" ${p.keep ? 'checked' : ''} onchange="ui.voiceBatch[${idx}].keep=this.checked; renderVoicePreviewOnly();" />
-              <span>${p.note || p.rawText}</span>
+              <span>${esc(p.note || p.rawText)}</span>
             </label>
-            <div class="row-gap">
-              ${p.missingAmount || !p.amount ? '<span class="badge badge-amber">Перевір суму</span>' : `<span class="badge badge-neutral">${p.dateGroup || 'Сьогодні'}</span>`}
-            </div>
+            ${fix || p.check ? '<span class="badge badge-amber">Перевір</span>' : `<span class="badge badge-neutral">${p.yesterday ? 'Вчора' : 'Сьогодні'}</span>`}
           </div>
-
-          <div class="filter-row">
+          ${count ? '' : `<div class="filter-row">
             ${opTypes.map(t => `<button class="chip ${p.type === t.id ? 'active' : ''}" style="font-size:10.5px; padding:4px 8px;" onclick="switchParsedType(${idx}, '${t.id}')">${t.label}</button>`).join('')}
-          </div>
-
+          </div>`}
           <div style="display:grid; grid-template-columns: 1fr 1.2fr; gap:8px;">
             <div>
-              <span class="label-xxs">Сума (₴)</span>
-              <input class="input-field tabular" type="number" style="margin-top:3px; font-weight:700;" value="${p.amount || ''}" placeholder="0" oninput="ui.voiceBatch[${idx}].amount=parseInt(this.value,10)||0; ui.voiceBatch[${idx}].missingAmount=!this.value; renderVoicePreviewOnly();" />
+              <span class="label-xxs">Сума (${cur()})</span>
+              <input class="input-field tabular" inputmode="decimal" style="margin-top:3px; font-weight:700;" value="${majorValue(p.amount)}" placeholder="0" oninput="ui.voiceBatch[${idx}].amount=Ledger.toMinor(this.value)||0; ui.voiceBatch[${idx}].unitPrice=null;" />
             </div>
-            <div>
+            ${count || p.type === 'new_debt' ? '<div></div>' : `<div>
               <span class="label-xxs">Канал оплати</span>
               <select class="select-field" style="margin-top:3px;" onchange="ui.voiceBatch[${idx}].channel=this.value;">
                 ${Object.entries(CHANNELS).map(([k, v]) => `<option value="${k}" ${p.channel === k ? 'selected' : ''}>${v.label}</option>`).join('')}
               </select>
-            </div>
+            </div>`}
           </div>
-
+          ${count ? `<div class="label-xxs">${p.type === 'cash_count' ? 'Після збереження відкриється звірка з цією сумою' : 'Звіримо з ранковим розміном'}</div>` : `
           <div class="row-between label-xxs">
-            <span>${p.qty ? `${p.qty} ${p.unit} • ${p.unitPrice || '?'} ₴/${p.unit}` : p.category}</span>
-            <label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
-              <input type="checkbox" ${p.funding === 'personal' ? 'checked' : ''} onchange="ui.voiceBatch[${idx}].funding=this.checked?'personal':'cash_drawer';" />
+            <span>${esc(p.unitPrice ? `${p.qty} ${p.unit} • ${fmt(p.unitPrice)}/${p.unit}` : p.category + (p.counterpartyName ? ' • ' + p.counterpartyName : ''))}</span>
+            ${['expense', 'staff_advance', 'debt_payment'].includes(p.type) ? `<label style="display:flex; align-items:center; gap:5px; cursor:pointer;">
+              <input type="checkbox" ${p.funding === 'personal' ? 'checked' : ''} onchange="ui.voiceBatch[${idx}].funding=this.checked?'personal':'business';" />
               З особистих
-            </label>
-          </div>
-
+            </label>` : ''}
+          </div>`}
           ${p.type === 'debt_payment' ? `
             <div style="display:flex; flex-wrap:wrap; gap:5px;">
-              ${openDebtSuppliers.map(s => `<button class="chip ${p.counterpartyId === s.id ? 'active' : ''}" style="font-size:10.5px; padding:4px 8px;" onclick="pickSupplierForVoice(${idx}, '${s.id}')">${s.name} (${fmt(supDebt(s))})</button>`).join('')}
+              ${openDebtSuppliers.length ? openDebtSuppliers.map(s => `<button class="chip ${p.counterpartyId === s.id ? 'active' : ''}" style="font-size:10.5px; padding:4px 8px;" onclick="pickSupplierForVoice(${idx}, '${s.id}')">${esc(s.name)} (${fmt(supDebt(s))})</button>`).join('') : '<span class="label-xxs">Відкритих боргів немає</span>'}
             </div>
           ` : ''}
-        </div>
-      `).join('')}
+        </div>`;
+      }).join('')}
 
       <button class="btn btn-accent" onclick="commitVoiceBatch()" ${keepCount === 0 ? 'disabled' : ''}>
         ${keepCount > 1 ? `Зберегти всі (${keepCount})` : 'Підтвердити та зберегти'}
@@ -1093,189 +1153,180 @@ async function handleInvoicePhoto(e) {
   if (!file) return;
   ui.invoicePhotoUrl = URL.createObjectURL(file);
   ui.invoiceLoading = true;
+  ui.invoiceScan = null;
   renderSheet();
-
-  try {
-    const imageBase64 = await fileToBase64(file);
-    const resp = await fetch('/api/ocr', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ imageBase64, mimeType: file.type || 'image/jpeg' })
+  const doc = await storePhoto(file);
+  let data = null;
+  try { data = await callOcr(file, 'invoice'); } catch (err) { data = null; }
+  ui.invoiceLoading = false;
+  ui.invoiceScan = blankInvoice();
+  ui.invoiceScan.doc = doc;
+  if (data) {
+    const lines = (Array.isArray(data.lines) ? data.lines : []).slice(0, 60).map(l => ({
+      name: String(l.name || 'Позиція'), qty: Number(l.qty) > 0 ? Number(l.qty) : 1, price: Math.max(0, Math.round(Number(l.price) * 100) || 0)
+    }));
+    const linesSum = lines.reduce((a, l) => a + Math.round(l.qty * l.price), 0);
+    const printed = Math.max(0, Math.round(Number(data.printedTotal) * 100) || 0);
+    const sup = data.supplier ? matchExplicitSupplier(String(data.supplier)) : null;
+    Object.assign(ui.invoiceScan, {
+      recognized: true, supplierId: sup ? sup.id : 'new_supplier', supplierName: String(data.supplier || ''), num: String(data.num || ''),
+      lines, printedTotal: printed, total: printed || linesSum
     });
-
-    if (!resp.ok) throw new Error('OCR unavailable');
-    const data = await resp.json();
-    if (!data || !Array.isArray(data.lines) || !data.lines.length) throw new Error('Empty OCR');
-
-    ui.invoiceScan = {
-      supplierId: state.suppliers[0]?.id || 'sup-moloko',
-      supplierName: data.supplier || 'Постачальник з фото',
-      num: data.num || ('НК-' + Math.floor(400 + Math.random() * 500)),
-      printedTotal: Number(data.printedTotal) || data.lines.reduce((a, l) => a + (Number(l.qty) * Number(l.price)), 0),
-      payMode: 'debt',
-      lines: data.lines.map(l => ({ name: l.name || 'Позиція', qty: Number(l.qty) || 1, price: Number(l.price) || 0 }))
-    };
-    toast('Накладну розпізнано через Gemini Vision ✓');
-  } catch (err) {
-    loadDemoInvoice();
-    toast('OCR ще не налаштований у Vercel (додай GEMINI_API_KEY) — показано демо-скан');
-  } finally {
-    ui.invoiceLoading = false;
-    renderSheet();
+    toast('Перевірте суму й постачальника');
+  } else {
+    toast('Не вдалося розпізнати. Фото збережено, введіть суму вручну');
   }
+  renderSheet();
 }
 
 function loadDemoInvoice() {
   ui.invoiceScan = {
-    supplierId: 'sup-moloko',
-    supplierName: 'Молоко Ферма',
-    num: 'МФ-415',
-    printedTotal: 5120,
-    payMode: 'debt',
-    lines: [
-      { name: 'Молоко 3.2% (40 л)', qty: 40, price: 48 },
-      { name: 'Вершки 33% (20 л)', qty: 20, price: 145 }
-    ]
+    ...blankInvoice(), recognized: true, supplierId: (state.suppliers.find(s => s.name === 'Молоко Ферма') || {}).id || 'new_supplier',
+    supplierName: 'Молоко Ферма', num: 'МФ-415', printedTotal: 512000, total: 512000,
+    lines: [{ name: 'Молоко 3.2% (40 л)', qty: 40, price: 4800 }, { name: 'Вершки 33% (20 л)', qty: 20, price: 14500 }]
   };
   renderSheet();
 }
 
 function renderInvoiceScanEditor() {
   const sc = ui.invoiceScan;
-  const calcSum = sc.lines.reduce((a, l) => a + (l.qty * l.price), 0);
-  const diff = sc.printedTotal - calcSum;
-
+  const calc = sc.lines.reduce((a, l) => a + Math.round(l.qty * l.price), 0);
+  const diff = sc.total - calc;
+  const seen = sc.doc && state.operations.some(o => o.document && o.document.sha256 && o.document.sha256 === sc.doc.sha256 && !Ledger.reversedBy(state, o.id));
+  const inp = 'class="input-field tabular" inputmode="decimal"';
   return `
     <div class="card" style="padding:13px; display:flex; flex-direction:column; gap:10px;">
-      <div class="row-between">
-        <strong style="font-size:13.5px;">${sc.supplierName} • ${sc.num}</strong>
-        <span class="label-xxs tabular">На папері: ${fmt(sc.printedTotal)}</span>
+      ${seen ? '<div class="alert-strip"><span>Це фото вже є в обліку. Можливий дубль.</span></div>' : ''}
+      <select class="select-field" onchange="ui.invoiceScan.supplierId=this.value; renderSheet();">
+        <option value="new_supplier" ${sc.supplierId === 'new_supplier' ? 'selected' : ''}>+ Новий постачальник</option>
+        ${getSuppliers().map(s => `<option value="${s.id}" ${sc.supplierId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+      </select>
+      ${sc.supplierId === 'new_supplier' ? `<input class="input-field" placeholder="Назва постачальника" value="${esc(sc.supplierName)}" oninput="ui.invoiceScan.supplierName=this.value;" />` : ''}
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+        <div><span class="label-xxs">Номер</span><input class="input-field" value="${esc(sc.num)}" oninput="ui.invoiceScan.num=this.value;" /></div>
+        <div><span class="label-xxs">Сума на папері (${cur()})</span><input ${inp} style="font-weight:700;" value="${majorValue(sc.total)}" placeholder="0" oninput="ui.invoiceScan.total=Ledger.toMinor(this.value)||0; updateInvoiceTotals();" /></div>
       </div>
-
-      ${diff !== 0 ? `
-        <div style="background:var(--danger-soft); border:1px solid var(--danger-border); color:var(--danger); padding:9px 11px; border-radius:11px; font-size:12px; font-weight:600;">
-          Помилка постачальника на ${diff > 0 ? '+' : ''}${fmt(diff)}! Реальна сума позицій: ${fmt(calcSum)}
+      ${sc.lines.length ? `
+        <div id="inv-diff" class="badge ${diff ? 'badge-amber' : 'badge-emerald'}">${invoiceDiffText(diff, calc)}</div>
+        <div style="display:flex; flex-direction:column; gap:6px;">
+          ${sc.lines.map((l, i) => `
+            <div style="display:grid; grid-template-columns: 1.5fr 54px 72px; gap:6px; align-items:center;">
+              <span style="font-size:12px;">${esc(l.name)}</span>
+              <input ${inp} style="padding:5px 6px; font-size:12px;" value="${l.qty}" oninput="ui.invoiceScan.lines[${i}].qty=parseFloat(this.value.replace(',','.'))||0; updateInvoiceTotals();" />
+              <input ${inp} style="padding:5px 6px; font-size:12px;" value="${majorValue(l.price)}" oninput="ui.invoiceScan.lines[${i}].price=Ledger.toMinor(this.value)||0; updateInvoiceTotals();" />
+            </div>`).join('')}
+        </div>` : ''}
+      <div class="seg-control" style="grid-template-columns:repeat(3,1fr);">
+        ${[['debt', 'В борг'], ['cash', 'Готівкою'], ['split', 'Частинами']].map(([k, l]) => `<button class="seg-btn ${sc.payMode === k ? 'active' : ''}" onclick="ui.invoiceScan.payMode='${k}'; renderSheet();">${l}</button>`).join('')}
+      </div>
+      ${sc.payMode === 'split' ? `
+        <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:6px;">
+          ${[['cash', 'З каси'], ['bank', 'З рахунку'], ['owner', 'З особистих']].map(([k, l]) => `<div><span class="label-xxs">${l}</span><input ${inp} value="${majorValue(sc.split[k])}" placeholder="0" oninput="ui.invoiceScan.split.${k}=Ledger.toMinor(this.value)||0; updateInvoiceTotals();" /></div>`).join('')}
         </div>
-      ` : `
-        <span class="badge badge-emerald">Арифметика сходиться: ${fmt(calcSum)} ✓</span>
-      `}
-
-      <div style="display:flex; flex-direction:column; gap:6px;">
-        ${sc.lines.map((l, idx) => `
-          <div style="display:grid; grid-template-columns: 1.5fr 54px 66px; gap:6px; align-items:center;">
-            <span style="font-size:12px;">${l.name}</span>
-            <input class="input-field tabular" type="number" style="padding:5px 6px; font-size:12px;" value="${l.qty}" oninput="ui.invoiceScan.lines[${idx}].qty=parseFloat(this.value)||0; renderSheet();" />
-            <input class="input-field tabular" type="number" style="padding:5px 6px; font-size:12px;" value="${l.price}" oninput="ui.invoiceScan.lines[${idx}].price=parseFloat(this.value)||0; renderSheet();" />
-          </div>
-        `).join('')}
-      </div>
-
-      <div class="seg-control">
-        <button class="seg-btn ${sc.payMode === 'debt' ? 'active' : ''}" onclick="ui.invoiceScan.payMode='debt'; renderSheet();">В борг (FIFO)</button>
-        <button class="seg-btn ${sc.payMode === 'cash' ? 'active' : ''}" onclick="ui.invoiceScan.payMode='cash'; renderSheet();">Оплачено готівкою</button>
-      </div>
-
-      <button class="btn btn-accent" onclick="commitInvoiceScan(${calcSum})">
-        Виправити та зберегти (${fmt(calcSum)})
-      </button>
+        <div id="inv-rest" class="label-xxs">${invoiceRestText(sc)}</div>` : ''}
+      <button id="inv-save" class="btn btn-accent" onclick="commitInvoiceScan()">Зберегти (${fmt(sc.total)})</button>
     </div>
   `;
 }
 
-function commitInvoiceScan(finalSum) {
+function commitInvoiceScan() {
   const sc = ui.invoiceScan;
-  if (!sc || finalSum <= 0) return;
-  const sup = state.suppliers.find(s => s.id === sc.supplierId);
-  if (sc.payMode === 'debt' && sup) {
-    sup.invoices.push({ id: 'inv-' + Date.now(), num: sc.num, date: 'Сьогодні', due: 'В межах строку', overdue: false, total: finalSum, paid: 0 });
-  } else {
-    const vId = sup ? sup.venueId : activeVenueId();
-    state.venues[vId].cash -= finalSum;
-    state.transactions.unshift({
-      id: 'tx-' + Date.now(), venueId: vId, date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: nowTime(),
-      type: 'expense', amount: -finalSum, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-      counterparty: sc.supplierName, counterpartyId: sc.supplierId,
-      category: 'Накладна (готівка)', source: 'invoice_photo', externalId: 'inv_' + sc.num.toLowerCase(),
-      comment: `Скан накладної ${sc.num}`
+  if (!sc) return;
+  if (!(sc.total > 0)) { toast('Введіть суму накладної'); return; }
+  const vId = activeVenueId();
+  const paid = sc.payMode === 'cash' ? { cash: sc.total, bank: 0, owner: 0 } : (sc.payMode === 'split' ? sc.split : { cash: 0, bank: 0, owner: 0 });
+  const rest = sc.total - paid.cash - paid.bank - paid.owner;
+  if (rest < 0) { toast('Оплачено більше, ніж сума накладної'); return; }
+  let sup = state.suppliers.find(s => s.id === sc.supplierId);
+  if (!sup && !sc.supplierName.trim()) { toast('Вкажіть постачальника'); return; }
+  const dup = sup && sc.num.trim() && state.operations.some(o => o.counterparty_id === sup.id && o.document && o.document.number === sc.num.trim() && o.kind === 'expense' && !Ledger.reversedBy(state, o.id));
+  if (dup && !confirm(`Накладна ${sc.num} від «${sup.name}» вже є. Зберегти ще одну?`)) return;
+  const ok = mutate(() => {
+    if (!sup) sup = addSupplier(vId, sc.supplierName.trim());
+    Ledger.post(state, {
+      venue_id: vId, kind: 'expense', tag: rest ? 'new_debt' : 'expense', pnl_minor: -sc.total,
+      legs: [{ account: 'cash', minor: -paid.cash }, { account: 'bank', minor: -paid.bank }, { account: 'owner', minor: -paid.owner }, { account: 'supplier:' + sup.id, minor: -rest }],
+      counterparty_id: sup.id, counterparty: sup.name, category: 'Накладна', note: `${sup.name}${sc.num.trim() ? ' • ' + sc.num.trim() : ''}`,
+      document: { id: Ledger.uuid(), sha256: sc.doc ? sc.doc.sha256 : null, number: sc.num.trim() || null, currency: state.base_currency, total_minor: sc.total, due_date: null },
+      source: { type: sc.doc ? 'photo' : 'manual', external_id: null, confirmed_by_user: true }
     });
-  }
+  });
+  if (!ok) return;
   ui.invoiceScan = null;
   ui.invoicePhotoUrl = null;
-  saveState();
-  closeSheet();
-  render();
-  toast(`Накладну ${sc.num} (${fmt(finalSum)}) збережено ✓`);
+  closeSheet(); render();
+  toast(`Накладну (${fmt(sc.total)}) збережено ✓`);
 }
 
 // --- Z-ЗВІТ + ЗАХИСТ ВІД ДУБЛЯ ---
-function handleZPhoto(e) {
+async function handleZPhoto(e) {
   const file = e.target.files && e.target.files[0];
   if (!file) return;
   ui.zPhotoUrl = URL.createObjectURL(file);
-  loadDemoZReport();
+  ui.zLoading = true;
+  ui.zScan = null;
+  renderSheet();
+  const doc = await storePhoto(file);
+  let d = null;
+  try { d = await callOcr(file, 'zreport'); } catch (err) { d = null; }
+  ui.zLoading = false;
+  ui.zScan = { ...blankZ(), doc };
+  if (d) {
+    const n = (x) => Math.max(0, Math.round(Number(x) * 100) || 0);
+    Object.assign(ui.zScan, { number: String(d.number || ''), cash: n(d.cash), card: n(d.card), tips: n(d.tips) });
+    toast('Перевірте цифри перед збереженням');
+  } else toast('Не вдалося розпізнати. Фото збережено, введіть цифри');
+  renderSheet();
 }
 
 function loadDemoZReport() {
-  const vId = activeVenueId();
-  ui.zScan = {
-    externalId: `zrep_20261223_${vId}`,
-    cash: vId === 'center' ? 9800 : 12400,
-    card: vId === 'center' ? 14200 : 18600,
-    venueId: vId
-  };
+  ui.zScan = { ...blankZ(), number: '1042', cash: 980000, card: 1420000, tips: 46000 };
   renderSheet();
 }
 
 function renderZScanPreview() {
   const z = ui.zScan;
-  const isDup = state.importedExternalIds.includes(z.externalId);
+  const date = Ledger.currentDate(state, z.venueId);
+  const day = Ledger.totals(state, { venueId: z.venueId, from: date, to: date });
+  const field = (k, l) => `<div><span class="label-xxs">${l}</span><input class="input-field tabular" inputmode="decimal" style="font-weight:700;" value="${majorValue(z[k])}" placeholder="0" oninput="ui.zScan.${k}=Ledger.toMinor(this.value)||0; updateZTotal();" /></div>`;
   return `
     <div class="card" style="padding:13px; display:flex; flex-direction:column; gap:10px;">
       <div class="row-between">
-        <strong style="font-size:13.5px;">Z-звіт • ${state.venues[z.venueId].name}</strong>
-        <span class="badge badge-neutral">${z.externalId}</span>
+        <strong style="font-size:13.5px;">Z-звіт • ${esc(state.venues[z.venueId].name)}</strong>
+        <span class="badge badge-neutral">${dayLabel(date, z.venueId)}</span>
       </div>
+      ${day.revenue > 0 ? `<div class="label-xs" style="color:var(--accent);">Сьогодні вже записано виручку ${fmt(day.revenue)}. Z-звіт додасть ще.</div>` : ''}
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div style="background:var(--bg-subtle); padding:10px; border-radius:11px;">
-          <div class="label-xxs">Готівка зміни</div>
-          <strong class="tabular" style="font-size:15px; color:var(--emerald);">+${fmt(z.cash)}</strong>
-        </div>
-        <div style="background:var(--bg-subtle); padding:10px; border-radius:11px;">
-          <div class="label-xxs">Термінал</div>
-          <strong class="tabular" style="font-size:15px;">+${fmt(z.card)}</strong>
-        </div>
+        ${field('cash', 'Готівка')}${field('card', 'Термінал')}${field('tips', 'З них чайові')}
+        <div><span class="label-xxs">Номер звіту</span><input class="input-field" value="${esc(z.number)}" oninput="ui.zScan.number=this.value;" /></div>
       </div>
-      ${isDup ? `
-        <div style="background:var(--accent-soft); border:1px solid var(--accent-border); padding:9px 11px; border-radius:11px; font-size:12px;">
-          Цей Z-звіт вже імпортовано (захист від дубля за <strong>${z.externalId}</strong>).
-        </div>
-        <button class="btn btn-subtle" onclick="closeSheet()">Закрити (дубль заблоковано)</button>
-      ` : `
-        <button class="btn btn-emerald" onclick="commitZReport()">Зарахувати Z-звіт (+${fmt(z.cash + z.card)})</button>
-      `}
+      <label class="row-between label-xs" style="cursor:pointer;"><span>Чайові вже видали з каси</span><input type="checkbox" ${z.tipsPaid ? 'checked' : ''} onchange="ui.zScan.tipsPaid=this.checked;" /></label>
+      <button id="z-save" class="btn btn-emerald" onclick="commitZReport()">Зарахувати виручку (${fmt(z.cash + z.card - z.tips)})</button>
     </div>
   `;
 }
 
 function commitZReport() {
   const z = ui.zScan;
-  if (!z || state.importedExternalIds.includes(z.externalId)) return;
-  state.importedExternalIds.push(z.externalId);
-  state.venues[z.venueId].cash += z.cash;
-  state.venues[z.venueId].card += z.card;
-  state.transactions.unshift({
-    id: 'tx-' + Date.now(), venueId: z.venueId, date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: nowTime(),
-    type: 'income', amount: z.cash + z.card, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-    counterparty: 'Z-звіт зміни (Zero-API)', counterpartyId: 'z_report',
-    category: 'Виручка Z-звіт', source: 'z_report_photo', externalId: z.externalId,
-    comment: `Готівка ${fmt(z.cash)} + Термінал ${fmt(z.card)}`
+  if (!z) return;
+  const total = z.cash + z.card, sales = total - z.tips;
+  if (!(sales > 0)) { toast('Перевірте суми Z-звіту'); return; }
+  const ext = z.number.trim() ? 'z:' + z.number.trim() : null;
+  if (ext && Ledger.activeExternal(state, z.venueId, ext)) { toast(`Z-звіт № ${z.number.trim()} уже зараховано`); return; }
+  const ok = mutate(() => {
+    const base = { venue_id: z.venueId, counterparty: 'Каса', source: { type: z.doc ? 'photo' : 'manual', external_id: ext, confirmed_by_user: true } };
+    Ledger.post(state, {
+      ...base, kind: 'income', tag: 'income', pnl_minor: sales, category: 'Виручка Z-звіт', note: `Z-звіт${z.number.trim() ? ' № ' + z.number.trim() : ''}`,
+      legs: [{ account: 'cash', minor: z.cash }, { account: 'card_pending', minor: z.card }, { account: 'tips', minor: -z.tips }],
+      document: { id: Ledger.uuid(), sha256: z.doc ? z.doc.sha256 : null, number: z.number.trim() || null, currency: state.base_currency, total_minor: total, due_date: null }
+    });
+    if (z.tips && z.tipsPaid) Ledger.post(state, { ...Ledger.entry('tips_payout', z.tips), venue_id: z.venueId, tag: 'tips_payout', category: 'Чайові персоналу', note: 'Чайові видано з каси' });
   });
+  if (!ok) return;
   ui.zScan = null;
   ui.zPhotoUrl = null;
-  saveState();
-  closeSheet();
-  render();
-  toast('Z-звіт зараховано • Захист від дубля активовано ✓');
+  closeSheet(); render();
+  toast('Z-звіт зараховано ✓');
 }
 
 // =========================================================================
@@ -1287,233 +1338,167 @@ function openModal(html) {
 }
 function closeModal() { document.getElementById('modal-overlay').classList.remove('open'); }
 
-function openTxModal(txId) {
-  const tx = state.transactions.find(t => t.id === txId);
-  if (!tx) return;
-  const chKey = tx.channel || tx.method || 'unknown';
+function openTxModal(opId) {
+  const op = state.operations.find(t => t.id === opId);
+  if (!op) return;
+  const amount = opAmount(op);
+  const rev = Ledger.reversedBy(state, op.id);
+  const locked = op.kind === 'adjustment' || op.tag === 'opening' || !!rev;
+  const closed = !!Ledger.coveringShift(state, op);
+  const editable = !locked && SIMPLE_TAGS.includes(op.tag) && op.legs.length === (op.pnl_minor ? 1 : 2);
+  const names = { cash: 'Каса', bank: 'Рахунок', card_pending: 'Термінал, очікуємо', delivery_pending: 'Доставка, очікуємо', owner: 'Власник', safe: 'Сейф', tips: 'Чайові', unclassified: 'Уточнити', opening_balance: 'Старт' };
   openModal(`
-    <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
-      <strong>Деталі операції</strong>
-      <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
-    </div>
+    ${modalHead('Деталі операції')}
     <div style="padding:16px; overflow-y:auto; display:flex; flex-direction:column; gap:12px;">
       <div class="row-between">
         <div>
-          <div style="font-size:15px; font-weight:700;">${tx.counterparty}</div>
-          <div class="label-xxs">${tx.category} • ${tx.source} • ${tx.dateGroup}, ${tx.time}</div>
+          <div style="font-size:15px; font-weight:700;">${esc(op.note || op.counterparty)}</div>
+          <div class="label-xxs">${esc(op.category)} • ${dayLabel(op.business_date, op.venue_id)}, ${opTime(op)}</div>
         </div>
-        <strong class="tabular" style="font-size:18px; color:${tx.amount > 0 ? 'var(--emerald)' : 'var(--text-main)'}">${tx.amount > 0 ? '+' : ''}${fmt(tx.amount)}</strong>
+        <strong class="tabular" style="font-size:18px; color:${amount > 0 && op.pnl_minor ? 'var(--emerald)' : 'var(--text-main)'}">${amount > 0 ? '+' : ''}${fmt(amount)}</strong>
       </div>
-      <div>
-        <span class="label-xxs">Сума (₴)</span>
-        <input id="edit-tx-sum" class="input-field tabular" type="number" style="margin-top:3px;" value="${Math.abs(tx.amount)}" />
+      <div style="background:var(--bg-subtle); border-radius:12px; padding:8px 12px;">
+        ${op.legs.map(l => `<div class="row-between label-xs"><span>${l.account.startsWith('supplier:') ? 'Борг постачальнику' : names[l.account]}</span><span class="tabular">${l.minor > 0 ? '+' : ''}${fmt(l.minor)}</span></div>`).join('')}
       </div>
-      <div>
-        <span class="label-xxs">Примітка</span>
-        <input id="edit-tx-comment" class="input-field" style="margin-top:3px;" value="${(tx.comment || '').replace(/"/g, '&quot;')}" />
-      </div>
-      <div>
-        <span class="label-xxs">Канал оплати</span>
-        <select id="edit-tx-channel" class="select-field" style="margin-top:3px;">
-          ${Object.entries(CHANNELS).map(([k, v]) => `<option value="${k}" ${chKey === k ? 'selected' : ''}>${v.label}</option>`).join('')}
-        </select>
-      </div>
-      <label class="row-between label-xs" style="background:var(--bg-subtle); padding:9px 12px; border-radius:11px; cursor:pointer;">
-        <span>Оплачено з особистих грошей</span>
-        <input id="edit-tx-personal" type="checkbox" ${tx.funding === 'personal' ? 'checked' : ''} />
-      </label>
-      <details style="font-size:11px; color:var(--text-muted);">
-        <summary style="cursor:pointer; user-select:none;">Технічні дані</summary>
-        <div class="code-box" style="margin-top:6px;">${JSON.stringify({ source: tx.source, external_id: tx.externalId, venue_id: tx.venueId, counterparty_id: tx.counterpartyId, amount: tx.amount }, null, 2)}</div>
-      </details>
-      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <button class="btn btn-danger-soft" onclick="deleteTransaction('${tx.id}')">Скасувати операцію</button>
-        <button class="btn btn-primary" onclick="updateTransaction('${tx.id}')">Зберегти</button>
-      </div>
+      ${rev ? `<div class="label-xs">Скасовано. Причина: ${esc(rev.correction_reason)}</div>` : ''}
+      ${op.document && op.document.sha256 ? `<button class="btn btn-subtle btn-sm" onclick="showPhoto('${op.document.sha256}')">Показати фото</button><div id="photo-host"></div>` : ''}
+      ${editable ? `
+        <div><span class="label-xxs">Сума (${cur()})</span><input id="edit-tx-sum" class="input-field tabular" inputmode="decimal" style="margin-top:3px;" value="${majorValue(Math.abs(amount))}" /></div>
+        <div><span class="label-xxs">Примітка</span><input id="edit-tx-comment" class="input-field" style="margin-top:3px;" value="${esc(op.note)}" /></div>
+        ${['expense', 'income', 'refund', 'staff_advance'].includes(op.tag) ? `
+          <div><span class="label-xxs">Канал оплати</span><select id="edit-tx-channel" class="select-field" style="margin-top:3px;">
+            ${Object.entries(CHANNELS).map(([k, v]) => `<option value="${k}" ${opChannel(op) === k ? 'selected' : ''}>${v.label}</option>`).join('')}
+          </select></div>` : ''}
+        ${['expense', 'staff_advance'].includes(op.tag) ? `
+          <label class="row-between label-xs" style="background:var(--bg-subtle); padding:9px 12px; border-radius:11px; cursor:pointer;">
+            <span>Оплачено з особистих грошей</span><input id="edit-tx-personal" type="checkbox" ${op.legs[0].account === 'owner' ? 'checked' : ''} />
+          </label>` : ''}` : ''}
+      ${locked ? '' : `
+        <div><span class="label-xxs">Причина ${closed ? '(зміна закрита, обов’язково)' : '(необов’язково)'}</span><input id="edit-tx-reason" class="input-field" style="margin-top:3px;" placeholder="Наприклад: помилка в сумі" /></div>
+        <div style="display:grid; grid-template-columns:${editable ? '1fr 1fr' : '1fr'}; gap:8px;">
+          <button class="btn btn-danger-soft" onclick="deleteTransaction('${op.id}')">Скасувати операцію</button>
+          ${editable ? `<button class="btn btn-primary" onclick="updateTransaction('${op.id}')">Зберегти</button>` : ''}
+        </div>`}
     </div>
   `);
 }
 
-function updateTransaction(txId) {
-  const tx = state.transactions.find(t => t.id === txId);
-  if (!tx) return;
-  const newAbs = parseInt(document.getElementById('edit-tx-sum').value, 10);
-  const newComment = document.getElementById('edit-tx-comment').value.trim();
-  const newChannel = document.getElementById('edit-tx-channel').value;
-  const newFunding = document.getElementById('edit-tx-personal').checked ? 'personal' : 'cash_drawer';
-  if (!newAbs || newAbs <= 0) return;
-
-  // Відкотити старий вплив на баланс
-  const oldCh = tx.channel || tx.method || 'cash';
-  if (tx.funding !== 'personal') {
-    if (oldCh === 'cash') state.venues[tx.venueId].cash -= tx.amount;
-    else if (oldCh === 'card') state.venues[tx.venueId].card -= tx.amount;
-  }
-
-  const newSigned = tx.amount >= 0 ? newAbs : -newAbs;
-  tx.amount = newSigned;
-  tx.comment = newComment;
-  tx.channel = newChannel;
-  tx.method = newChannel === 'cash' ? 'cash' : 'card';
-  tx.funding = newFunding;
-
-  // Застосувати новий вплив на баланс
-  if (newFunding !== 'personal') {
-    if (newChannel === 'cash') state.venues[tx.venueId].cash += newSigned;
-    else if (newChannel === 'card') state.venues[tx.venueId].card += newSigned;
-  }
-
-  saveState();
-  closeModal();
-  render();
-  toast('Операцію оновлено ✓');
+function updateTransaction(opId) {
+  const op = state.operations.find(t => t.id === opId);
+  const val = (id) => document.getElementById(id);
+  const minor = Ledger.toMinor(val('edit-tx-sum').value);
+  if (!op || !(minor > 0)) { toast('Перевірте суму'); return; }
+  const channel = val('edit-tx-channel') ? val('edit-tx-channel').value : 'cash';
+  const personal = !!(val('edit-tx-personal') && val('edit-tx-personal').checked);
+  const reason = val('edit-tx-reason').value;
+  const ok = mutate(() => Ledger.replace(state, opId, {
+    ...Ledger.entry(op.tag, minor, channel, personal ? 'personal' : 'business'), tag: op.tag, scope: op.scope,
+    counterparty_id: op.counterparty_id, counterparty: op.counterparty, category: op.category, note: val('edit-tx-comment').value.trim(),
+    document: op.document, source: op.source
+  }, reason));
+  if (!ok) return;
+  closeModal(); render();
+  toast('Виправлено. Стару версію збережено в історії ✓');
 }
 
-function deleteTransaction(txId) {
-  const idx = state.transactions.findIndex(t => t.id === txId);
-  if (idx === -1) return;
-  const tx = state.transactions[idx];
-  const ch = tx.channel || tx.method || 'cash';
-  if (tx.funding !== 'personal') {
-    if (ch === 'cash') state.venues[tx.venueId].cash -= tx.amount;
-    else if (ch === 'card') state.venues[tx.venueId].card -= tx.amount;
-  }
-  if (tx.type === 'debt_payment' && tx.fifoAllocations) {
-    const sup = state.suppliers.find(s => s.id === tx.counterpartyId);
-    if (sup) tx.fifoAllocations.forEach(a => { const inv = sup.invoices.find(i => i.id === a.invoiceId); if (inv) inv.paid = Math.max(0, inv.paid - a.amount); });
-  }
-  if (tx.type === 'staff_advance') {
-    const st = state.staff.find(s => s.id === tx.counterpartyId);
-    if (st) st.advances = Math.max(0, st.advances - Math.abs(tx.amount));
-  }
-  state.transactions.splice(idx, 1);
-  saveState();
-  closeModal();
-  render();
-  toast('Операцію скасовано, баланс відновлено ✓');
+function deleteTransaction(opId) {
+  const reason = document.getElementById('edit-tx-reason').value;
+  if (!mutate(() => Ledger.reverse(state, opId, reason))) return;
+  closeModal(); render();
+  toast('Операцію скасовано, запис лишився в історії ✓');
 }
 
-function openReconcileModal() {
-  const w = calcWallet();
+function openReconcileModal(prefill = null) {
+  const vId = activeVenueId();
+  const sh = Ledger.openShiftOf(state, vId);
+  const starting = !sh || !sh.opening_confirmed;
+  ui.count = { venueId: vId, actual: prefill, collected: 0 };
+  const hint = starting ? 'Перерахуйте готівку, з якої починаєте день. Далі касу рахуватиме waard.'
+    : (Ledger.isStale(state, vId) ? `Зміну за ${dayLabel(sh.business_date, vId)} не закрито. Перерахуйте касу зараз: звіримо всі дні разом.` : 'Спершу перерахуйте гроші в шухляді. Очікувану суму покажемо після цього.');
   openModal(`
-    <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
-      <strong>Звірка каси (10 сек)</strong>
-      <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
-    </div>
+    ${modalHead(starting ? 'Початок дня' : 'Звірка каси')}
     <div style="padding:16px; display:flex; flex-direction:column; gap:10px;">
+      <div class="label-xs">${esc(state.venues[vId].name)}. ${hint}</div>
       <div>
-        <span class="label-xxs">Було вранці (розмін), ₴</span>
-        <input id="rec-opening" class="input-field tabular" type="number" value="2000" style="margin-top:3px;" oninput="calcReconcile()" />
+        <span class="label-xxs">Скільки готівки в касі, ${cur()}</span>
+        <input id="rec-actual" class="input-field tabular" inputmode="decimal" placeholder="Введи перераховану суму" style="margin-top:3px; font-weight:700;" value="${prefill === null ? '' : majorValue(prefill, true)}" />
       </div>
-      <div>
-        <span class="label-xxs">Інкасація за день, ₴</span>
-        <input id="rec-incas" class="input-field tabular" type="number" value="0" style="margin-top:3px;" oninput="calcReconcile()" />
-      </div>
-      <div style="background:var(--bg-subtle); padding:10px 12px; border-radius:12px;">
-        <div class="label-xxs">Має бути в шухляді (тільки готівка):</div>
-        <strong id="rec-expected" class="tabular" style="font-size:20px;">${fmt(2000 + w.cash)}</strong>
-      </div>
-      <div>
-        <span class="label-xxs">Факт у шухляді на ранок, ₴</span>
-        <input id="rec-actual" class="input-field tabular" type="number" placeholder="Введи перераховану суму" style="margin-top:3px;" oninput="calcReconcile()" />
-      </div>
-      <div id="rec-diff-box" class="label-xs"></div>
-      <button class="btn btn-primary" onclick="saveReconcile()">Зафіксувати звірку</button>
+      <button class="btn btn-primary" onclick="${starting ? 'startDay()' : 'calcReconcile()'}">${starting ? 'Почати день' : 'Звірити'}</button>
     </div>
   `);
 }
 
 function calcReconcile() {
-  const opening = parseInt(document.getElementById('rec-opening')?.value, 10) || 0;
-  const incas = parseInt(document.getElementById('rec-incas')?.value, 10) || 0;
-  const w = calcWallet();
-  const expected = opening + w.cash - incas;
-  const expEl = document.getElementById('rec-expected');
-  if (expEl) expEl.textContent = fmt(expected);
-  const rawActual = document.getElementById('rec-actual')?.value;
-  const box = document.getElementById('rec-diff-box');
-  if (!box) return;
-  if (rawActual === '') { box.textContent = ''; return; }
-  const diff = (parseInt(rawActual, 10) || 0) - expected;
-  box.innerHTML = diff === 0
-    ? '<strong style="color:var(--emerald);">Ідеально сходиться! ✓</strong>'
-    : `<strong style="color:${diff < 0 ? 'var(--danger)' : 'var(--accent)'};">${diff < 0 ? 'Недостача' : 'Надлишок'}: ${fmt(diff)}</strong>`;
-}
-
-function saveReconcile() {
-  const rawActual = document.getElementById('rec-actual')?.value;
-  if (rawActual === '') return;
-  const opening = parseInt(document.getElementById('rec-opening')?.value, 10) || 0;
-  const incas = parseInt(document.getElementById('rec-incas')?.value, 10) || 0;
-  const w = calcWallet();
-  const expected = opening + w.cash - incas;
-  const diff = (parseInt(rawActual, 10) || 0) - expected;
-  const vId = activeVenueId();
-  if (diff !== 0) {
-    state.venues[vId].cash += diff;
-    state.transactions.unshift({
-      id: 'tx-' + Date.now(), venueId: vId, date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: nowTime(),
-      type: 'expense', amount: diff, method: 'cash', channel: 'cash', funding: 'cash_drawer',
-      counterparty: 'Звірка каси', counterpartyId: 'reconcile',
-      category: 'Звірка', source: 'reconcile', externalId: 'rec_' + Date.now().toString().slice(-6),
-      comment: diff < 0 ? 'Недостача при звірці каси' : 'Надлишок при звірці каси'
-    });
-    saveState();
-  }
-  closeModal();
-  render();
-  toast(diff === 0 ? 'Каса сходиться ✓' : `Зафіксовано різницю ${fmt(diff)} ✓`);
-}
-
-function openAddVenueModal() {
+  const actual = Ledger.toMinor(document.getElementById('rec-actual').value);
+  if (!(actual >= 0)) { toast('Введіть перераховану суму'); return; }
+  const vId = ui.count.venueId;
+  ui.count.actual = actual;
+  const expected = Ledger.balance(state, 'cash', vId);
+  const diff = actual - expected;
+  const w = calcWallet(vId);
   openModal(`
-    <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
-      <strong>Новий заклад</strong>
-      <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
-    </div>
+    ${modalHead('Звірка каси')}
     <div style="padding:16px; display:flex; flex-direction:column; gap:10px;">
-      <div>
-        <span class="label-xxs">Назва точки</span>
-        <input id="new-venue-name" class="input-field" placeholder="Наприклад: Пекарня • Поділ" style="margin-top:3px;" />
+      <div style="background:var(--bg-subtle); padding:10px 12px; border-radius:12px;">
+        <div class="row-between label-xs"><span>Має бути</span><strong id="rec-expected" class="tabular">${fmt(expected)}</strong></div>
+        <div class="row-between label-xs"><span>Порахували</span><strong class="tabular">${fmt(actual)}</strong></div>
       </div>
+      <strong id="rec-diff-box" style="font-size:18px; color:${diff === 0 ? 'var(--emerald)' : (diff < 0 ? 'var(--danger)' : 'var(--accent)')};">${diff === 0 ? 'Сходиться ✓' : `${diff < 0 ? 'Бракує' : 'Зайві'} ${fmt(Math.abs(diff))}`}</strong>
+      ${w.unknownCount ? `<div class="label-xs" style="color:var(--accent);">${w.unknownCount} операцій без каналу оплати. Можливо, різниця в них.</div>` : ''}
       <div>
-        <span class="label-xxs">Режим підключення</span>
-        <select id="new-venue-pos" class="select-field" style="margin-top:3px;">
-          <option value="0">Zero-API (Фото Z-звіту)</option>
-          <option value="1">Poster API (Read)</option>
-          <option value="2">Full Sync</option>
-        </select>
+        <span class="label-xxs">Забираєте з каси зараз (інкасація), ${cur()}</span>
+        <input id="rec-incas" class="input-field tabular" inputmode="decimal" placeholder="0" style="margin-top:3px;" />
       </div>
-      <button class="btn btn-primary" onclick="addVenue()">Додати заклад</button>
+      <button class="btn btn-primary" onclick="saveReconcile()">Закрити зміну</button>
+      <button class="btn btn-subtle" onclick="openReconcileModal(ui.count.actual)">Перерахувати ще раз</button>
     </div>
   `);
 }
 
-function addVenue() {
-  const name = document.getElementById('new-venue-name')?.value.trim();
-  const posLvl = parseInt(document.getElementById('new-venue-pos')?.value, 10) || 0;
-  if (!name) return;
-  const id = 'v_' + Date.now().toString(36);
-  state.venues[id] = { id, name, cash: 0, card: 0 };
-  state.posLevels[id] = posLvl;
-  state.dayClosed[id] = false;
-  state.chartData[id] = [
-    { day: 'Пн', in: 0, out: 0 }, { day: 'Вт', in: 0, out: 0 }, { day: 'Ср', in: 0, out: 0 },
-    { day: 'Чт', in: 0, out: 0 }, { day: 'Пт', in: 0, out: 0 }, { day: 'Сб', in: 0, out: 0 },
-    { day: 'Сьог', in: 0, out: 0 }
-  ];
-  state.venue = id;
-  saveState();
-  closeModal();
-  render();
-  toast(`Додано заклад «${name}» ✓`);
+function saveReconcile() {
+  const raw = document.getElementById('rec-incas').value.trim();
+  const collected = raw ? Ledger.toMinor(raw) : 0;
+  let sh = null;
+  if (!mutate(() => { sh = Ledger.closeShift(state, ui.count.venueId, ui.count.actual, collected); })) return;
+  closeModal(); render();
+  toast(sh.difference_minor === 0 ? 'Каса сходиться, зміну закрито ✓' : `Зміну закрито. Різниця ${fmt(sh.difference_minor)}`);
+}
+
+function openAddVenueModal(editId = null) {
+  const v = editId ? state.venues[editId] : null;
+  openModal(`
+    ${modalHead(v ? 'Заклад' : 'Новий заклад')}
+    <div style="padding:16px; display:flex; flex-direction:column; gap:10px;">
+      <div><span class="label-xxs">Назва точки</span><input id="new-venue-name" class="input-field" placeholder="Наприклад: Пекарня • Поділ" style="margin-top:3px;" value="${v ? esc(v.name) : ''}" /></div>
+      ${state.operations.length === 0 ? `<div><span class="label-xxs">Валюта обліку (після першого запису не змінюється)</span><select id="new-venue-cur" class="select-field" style="margin-top:3px;">${Object.keys(CURRENCIES).map(c => `<option ${state.base_currency === c ? 'selected' : ''}>${c}</option>`).join('')}</select></div>` : ''}
+      <button class="btn btn-primary" onclick="addVenue(${v ? `'${v.id}'` : ''})">${v ? 'Зберегти' : 'Додати заклад'}</button>
+    </div>
+  `);
+}
+
+function addVenue(editId = null) {
+  const name = document.getElementById('new-venue-name').value.trim();
+  const curSel = document.getElementById('new-venue-cur');
+  if (!name) { toast('Введіть назву'); return; }
+  const ok = mutate(() => {
+    if (curSel && state.operations.length === 0) state.base_currency = curSel.value;
+    if (editId) state.venues[editId].name = name;
+    else {
+      const id = 'v_' + Ledger.uuid();
+      state.venues[id] = { id, name, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' };
+      state.venue = id;
+    }
+  });
+  if (!ok) return;
+  closeModal(); render();
+  toast(`«${name}» збережено ✓`);
 }
 
 let fifoModalState = { supId: null, amount: 0, method: 'cash' };
 function openSupplierModal(supId) {
   const sup = state.suppliers.find(s => s.id === supId);
   if (!sup) return;
-  fifoModalState = { supId, amount: Math.min(supDebt(sup), 3500), method: 'cash' };
+  fifoModalState = { supId, amount: supDebt(sup), method: 'cash' };
   renderSupplierModal();
 }
 
@@ -1521,46 +1506,20 @@ function renderSupplierModal() {
   const sup = state.suppliers.find(s => s.id === fifoModalState.supId);
   if (!sup) return;
   const rem = supDebt(sup);
-  const plan = previewFifo(sup.id, fifoModalState.amount);
   openModal(`
-    <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
-      <div><strong>${sup.name}</strong><div class="label-xxs">Борг: <strong class="tabular">${fmt(rem)}</strong></div></div>
-      <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
-    </div>
+    ${modalHead(`${esc(sup.name)}<div class="label-xxs">Борг: <strong class="tabular">${fmt(rem)}</strong></div>`)}
     <div style="padding:14px 16px; overflow-y:auto; display:flex; flex-direction:column; gap:12px;">
-      <div style="display:flex; flex-direction:column; gap:8px;">
-        ${sup.invoices.map((inv, idx) => {
-          const owe = inv.total - inv.paid;
-          const pct = Math.min(100, Math.round((inv.paid / inv.total) * 100));
-          const willTake = plan.find(p => p.invoiceId === inv.id);
-          return `
-            <div style="background:var(--bg-subtle); padding:10px 12px; border-radius:12px; border:1px solid ${willTake ? 'var(--accent-border)' : 'transparent'};">
-              <div class="row-between" style="font-size:12.5px;">
-                <strong>#${idx + 1} ${inv.num} <span style="font-weight:400; color:var(--text-muted);">(${inv.date})</span></strong>
-                <strong class="tabular" style="color:${owe === 0 ? 'var(--emerald)' : 'var(--text-main)'}">${owe === 0 ? 'Закрито ✓' : fmt(owe)}</strong>
-              </div>
-              <div class="progress-track"><div class="progress-fill" style="width:${pct}%; background:${owe === 0 ? 'var(--emerald)' : 'var(--accent)'};"></div></div>
-              <div class="row-between label-xxs">
-                <span>${inv.due}</span>
-                ${willTake ? `<span style="color:var(--accent); font-weight:600;">Спишеться: -${fmt(willTake.take)}</span>` : `<span>Сума: ${fmt(inv.total)}</span>`}
-              </div>
-            </div>
-          `;
-        }).join('')}
-      </div>
+      <div id="fifo-list" style="display:flex; flex-direction:column; gap:8px;">${renderFifoList()}</div>
       ${rem > 0 ? `
         <div class="card" style="padding:12px; display:flex; flex-direction:column; gap:9px;">
-          <strong style="font-size:13px;">FIFO-калькулятор оплати</strong>
-          <input class="input-field tabular" type="number" value="${fifoModalState.amount}" max="${rem}" oninput="fifoModalState.amount=parseInt(this.value,10)||0; renderSupplierModal();" />
+          <strong style="font-size:13px;">Оплата: спершу найстаріші</strong>
+          <input class="input-field tabular" inputmode="decimal" value="${majorValue(fifoModalState.amount)}" oninput="fifoModalState.amount=Ledger.toMinor(this.value)||0; updateFifo();" />
           <div class="seg-control">
             <button class="seg-btn ${fifoModalState.method === 'cash' ? 'active' : ''}" onclick="fifoModalState.method='cash'; renderSupplierModal();">З живої каси</button>
             <button class="seg-btn ${fifoModalState.method === 'card' ? 'active' : ''}" onclick="fifoModalState.method='card'; renderSupplierModal();">З рахунку</button>
           </div>
-          <button class="btn btn-accent" onclick="executeFifoPayment('${sup.id}', fifoModalState.amount, fifoModalState.method, 'invoice_photo'); closeModal();">
-            Списати ${fmt(Math.min(rem, fifoModalState.amount))} по FIFO
-          </button>
-        </div>
-      ` : ''}
+          <button id="fifo-pay" class="btn btn-accent" onclick="executeFifoPayment('${sup.id}', fifoModalState.amount, fifoModalState.method);">Оплатити ${fmt(Math.min(rem, fifoModalState.amount))}</button>
+        </div>` : ''}
     </div>
   `);
 }
@@ -1568,17 +1527,14 @@ function renderSupplierModal() {
 function openQrModal(staffId) {
   const st = state.staff.find(s => s.id === staffId);
   if (!st) return;
-  const isClosing = st.status === 'on';
+  const isClosing = staffOn(st);
   openModal(`
     <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
-      <strong>QR-відмітка зміни</strong>
+      <strong>Відмітка зміни</strong>
       <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
     </div>
     <div style="padding:20px 16px; display:flex; flex-direction:column; align-items:center; gap:14px; text-align:center;">
-      <div style="width:128px; height:128px; background:#FFFFFF; padding:12px; border-radius:18px; border:1px solid var(--border); display:grid; grid-template-columns:repeat(5,1fr); gap:4px;">
-        ${Array.from({ length: 25 }).map((_, i) => `<div style="background:${(i * 7 + st.name.length) % 2 === 0 ? '#141619' : 'transparent'}; border-radius:2px;"></div>`).join('')}
-      </div>
-      <div><div style="font-size:15px; font-weight:700;">${st.name} • ${st.role}</div></div>
+      <div><div style="font-size:15px; font-weight:700;">${esc(st.name)} • ${esc(st.role)}</div></div>
       <button class="btn ${isClosing ? 'btn-primary' : 'btn-emerald'}" onclick="toggleStaffCheckIn('${st.id}')">
         ${isClosing ? 'Підтвердити Чек-аут ✓' : 'Підтвердити Чек-ін ✓'}
       </button>
@@ -1589,9 +1545,14 @@ function openQrModal(staffId) {
 function toggleStaffCheckIn(staffId) {
   const st = state.staff.find(s => s.id === staffId);
   if (!st) return;
-  if (st.status === 'on') { st.status = 'closed'; toast(`${st.name}: зміну закрито ✓`); }
-  else { st.status = 'on'; st.checkIn = nowTime(); if (st.accrued === 0) st.accrued = 1200; toast(`${st.name}: на зміні з ${st.checkIn} ✓`); }
-  saveState(); closeModal(); render();
+  const on = staffOn(st);
+  const ok = mutate(() => {
+    if (on) st.checkOut = new Date().toISOString();
+    else { st.checkIn = new Date().toISOString(); st.checkOut = null; }
+  });
+  if (!ok) return;
+  closeModal(); render();
+  toast(on ? `${st.name}: зміну закрито ✓` : `${st.name}: на зміні ✓`);
 }
 
 function openAdvanceModal(staffId) {
@@ -1603,8 +1564,8 @@ function openAdvanceModal(staffId) {
       <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
     </div>
     <div style="padding:16px; display:flex; flex-direction:column; gap:12px;">
-      <div class="label-xs">${st.name} (${st.role})</div>
-      <input id="adv-amount" class="input-field tabular" type="number" value="1000" />
+      <div class="label-xs">${esc(st.name)} (${esc(st.role)})</div>
+      <input id="adv-amount" class="input-field tabular" inputmode="decimal" placeholder="Сума, ${cur()}" />
       <label class="row-between label-xs" style="background:var(--bg-subtle); padding:9px 12px; border-radius:11px; cursor:pointer;">
         <span>Видати з особистих грошей (не з каси)</span>
         <input id="adv-personal" type="checkbox" />
@@ -1616,20 +1577,15 @@ function openAdvanceModal(staffId) {
 
 function submitAdvance(staffId) {
   const st = state.staff.find(s => s.id === staffId);
-  const sum = parseInt(document.getElementById('adv-amount').value, 10);
-  const isPersonal = !!document.getElementById('adv-personal')?.checked;
-  if (!st || !sum || sum <= 0) return;
-  st.advances += sum;
-  if (!isPersonal) state.venues[st.venueId].cash -= sum;
-  state.transactions.unshift({
-    id: 'tx-' + Date.now(), venueId: st.venueId, date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: nowTime(),
-    type: 'staff_advance', amount: -sum, method: 'cash', channel: 'cash',
-    funding: isPersonal ? 'personal' : 'cash_drawer',
-    counterparty: `${st.name} (${st.role})`, counterpartyId: st.id,
-    category: 'Аванс персоналу', source: 'shifts_module', externalId: 'shifts_adv_' + Date.now().toString().slice(-5),
-    comment: isPersonal ? 'Аванс із особистих грошей' : 'Аванс із модуля Зміни'
-  });
-  saveState(); closeModal(); render();
+  const sum = Ledger.toMinor(document.getElementById('adv-amount').value);
+  const personal = document.getElementById('adv-personal').checked;
+  if (!st || !(sum > 0)) { toast('Введіть суму'); return; }
+  const ok = mutate(() => Ledger.post(state, {
+    ...Ledger.entry('staff_advance', sum, 'cash', personal ? 'personal' : 'business'), tag: 'staff_advance', venue_id: st.venueId,
+    counterparty_id: st.id, counterparty: st.name, category: 'Аванс персоналу', note: `Аванс: ${st.name}`
+  }));
+  if (!ok) return;
+  closeModal(); render();
   toast(`Аванс ${fmt(sum)} видано (${st.name}) ✓`);
 }
 
@@ -1640,121 +1596,82 @@ function openPostShiftModal() {
       <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
     </div>
     <div style="padding:16px; display:flex; flex-direction:column; gap:10px;">
-      <input id="rep-role" class="input-field" value="Бариста на підміну" />
-      <input id="rep-time" class="input-field" value="Завтра, 09:00–17:00" />
-      <input id="rep-rate" class="input-field tabular" type="number" value="1350" />
-      <button class="btn btn-accent" onclick="submitPostShift()">Опублікувати запит</button>
+      <input id="rep-role" class="input-field" placeholder="Роль: бариста, майстер..." />
+      <input id="rep-time" class="input-field" placeholder="Коли: завтра, 09:00–17:00" />
+      <input id="rep-rate" class="input-field tabular" inputmode="decimal" placeholder="Ставка, ${cur()}" />
+      <button class="btn btn-accent" onclick="submitPostShift()">Записати запит</button>
     </div>
   `);
 }
 
 function submitPostShift() {
-  const role = document.getElementById('rep-role').value.trim() || 'Помічник';
-  const time = document.getElementById('rep-time').value.trim() || 'Сьогодні';
-  const rate = parseInt(document.getElementById('rep-rate').value, 10) || 1200;
-  state.openReplacements.unshift({ id: 'rep-' + Date.now(), venueId: activeVenueId(), role, time, rate, acceptedBy: null });
-  saveState(); closeModal(); render();
-  toast('Запит на заміну опубліковано ✓');
+  const v = (id) => document.getElementById(id).value.trim();
+  const rate = Ledger.toMinor(v('rep-rate'));
+  if (!v('rep-role') || !v('rep-time')) { toast('Заповніть роль і час'); return; }
+  if (!mutate(() => state.openReplacements.unshift({ id: Ledger.uuid(), venueId: activeVenueId(), role: v('rep-role'), time: v('rep-time'), rate: rate > 0 ? rate : 0, acceptedBy: null }))) return;
+  closeModal(); render();
+  toast('Запит записано на цьому телефоні. Команді він не надсилається');
 }
 
-function simulateAcceptReplacement(repId) {
+function markReplacementFound(repId) {
   const r = state.openReplacements.find(x => x.id === repId);
-  if (!r) return;
-  r.acceptedBy = 'Анна К. (рейтинг 4.9★)';
-  saveState(); render();
-  toast('Заміну підтверджено: Анна К. ✓');
+  const name = r && prompt('Хто вийде на заміну?');
+  if (!name || !mutate(() => { r.acceptedBy = name.trim(); })) return;
+  render();
 }
 
-function setPosLevel(lvl) { state.posLevels[activeVenueId()] = lvl; saveState(); render(); toast('Рівень POS оновлено ✓'); }
 
-function syncPosNow() {
-  const vId = activeVenueId();
-  const extId = `poster_sync_${vId}_${isoDaysAgo(0).replace(/-/g, '')}`;
-  if (state.importedExternalIds.includes(extId)) { toast('Дані вже актуальні (дедуплікація по external_id) ✓'); return; }
-  state.importedExternalIds.push(extId);
-  state.venues[vId].cash += 3400;
-  state.venues[vId].card += 5200;
-  state.transactions.unshift({
-    id: 'tx-' + Date.now(), venueId: vId, date: isoDaysAgo(0), dateGroup: 'Сьогодні', time: nowTime(),
-    type: 'income', amount: 8600, method: 'card', channel: 'card', funding: 'cash_drawer',
-    counterparty: 'Poster API • Вечірній зріз', counterpartyId: 'pos_sync',
-    category: 'Виручка POS', source: 'pos_api', externalId: extId,
-    comment: 'Синхронізовано: 3 400 ₴ готівка + 5 200 ₴ термінал'
-  });
-  saveState(); render();
-  toast('Синхронізовано з Poster API: +8 600 ₴ ✓');
-}
 
 function toggleModule(key) {
-  state.modules[key] = !state.modules[key];
-  if (key === 'shifts' && !state.modules.shifts && state.tab === 'shifts') state.tab = 'kasa';
-  saveState(); render();
+  if (!mutate(() => {
+    state.modules[key] = !state.modules[key];
+    if (key === 'shifts' && !state.modules.shifts && state.tab === 'shifts') state.tab = 'kasa';
+  })) return;
+  render();
 }
 
 function downloadExport(format) {
-  const txs = state.venue === 'all' ? state.transactions : state.transactions.filter(t => t.venueId === state.venue);
-  let content = '', mime = '', ext = '';
+  const day = Ledger.currentDate(state, activeVenueId());
   if (format === 'csv') {
-    const header = 'id,venue_id,date,time,type,counterparty,amount,channel,funding,source,external_id\n';
-    const rows = txs.map(t => `${t.id},${t.venueId},${t.date || t.dateGroup},${t.time},${t.type},"${t.counterparty}",${t.amount},${t.channel || t.method},${t.funding || 'cash_drawer'},${t.source},${t.externalId}`).join('\n');
-    content = '\uFEFF' + header + rows;
-    mime = 'text/csv;charset=utf-8;';
-    ext = 'csv';
+    const cell = (x) => {
+      let s = String(x ?? '');
+      if (/^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-\d+(\.\d+)?$/.test(s))) s = "'" + s;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const cols = ['cash', 'bank', 'card_pending', 'delivery_pending', 'owner', 'safe', 'tips', 'unclassified', 'opening_balance'];
+    const head = ['id', 'business_date', 'time', 'venue', 'kind', 'type', 'counterparty', 'category', 'note', 'document_no', 'currency', 'result', ...cols, 'supplier_debt', 'corrects_id', 'reason'];
+    const rows = state.operations.filter(o => state.venue === 'all' || o.venue_id === state.venue).map(o => {
+      const leg = (f) => Ledger.toMajor(o.legs.reduce((a, l) => a + (f(l.account) ? l.minor : 0), 0));
+      return [o.id, o.business_date, opTime(o), state.venues[o.venue_id].name, o.kind, o.tag, o.counterparty, o.category, o.note, o.document && o.document.number, o.base_currency, Ledger.toMajor(o.pnl_minor),
+        ...cols.map(c => leg(a => a === c)), leg(a => a.startsWith('supplier:')), o.corrects_id, o.correction_reason];
+    });
+    saveFile(`waard_register_${day}.csv`, '\uFEFF' + [head, ...rows].map(r => r.map(cell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
   } else {
-    content = JSON.stringify({ exported_at: new Date().toISOString(), transactions: txs, suppliers: getSuppliers() }, null, 2);
-    mime = 'application/json;charset=utf-8;';
-    ext = 'json';
+    if (!mutate(() => { state.last_backup_at = new Date().toISOString(); })) return;
+    saveFile(`waard_backup_${day}.json`, JSON.stringify(state, null, 1), 'application/json');
+    render();
   }
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `waard_register_${activeVenueId()}.${ext}`;
-  a.click();
-  URL.revokeObjectURL(url);
-  toast(`Реєстр вивантажено (.${ext}) ✓`);
+  toast('Файл збережено ✓');
 }
 
 function openPulseModal() {
-  const w = calcWallet();
   const vId = activeVenueId();
-  const closed = state.dayClosed[vId];
+  const w = calcWallet(vId);
+  const last = lastCloseToday(vId);
+  const cell = (l, v, c = 'var(--text-main)') => `<div style="background:var(--bg-subtle); padding:10px; border-radius:12px;"><div class="label-xxs">${l}</div><strong class="tabular" style="font-size:15px; color:${c};">${v}</strong></div>`;
   openModal(`
-    <div style="padding:14px 16px; border-bottom:1px solid var(--border);" class="row-between">
-      <div><strong>Вечірній пульс • 22:00</strong><div class="label-xxs">${state.venue === 'all' ? 'Усі точки' : state.venues[vId].name}</div></div>
-      <button onclick="closeModal()" style="background:none; border:none; color:var(--text-muted); font-size:18px; cursor:pointer;">✕</button>
-    </div>
+    ${modalHead(`Вечірній пульс<div class="label-xxs">${esc(state.venues[vId].name)}</div>`)}
     <div style="padding:16px; overflow-y:auto; display:flex; flex-direction:column; gap:12px;">
       <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
-        <div style="background:var(--bg-subtle); padding:10px; border-radius:12px;">
-          <div class="label-xxs">Живий кеш у касі</div>
-          <strong class="tabular" style="font-size:15px;">${fmt(w.cash)}</strong>
-        </div>
-        <div style="background:var(--bg-subtle); padding:10px; border-radius:12px;">
-          <div class="label-xxs">Позакасові витрати</div>
-          <strong class="tabular" style="font-size:15px;">-${fmt(w.todayOffPos)}</strong>
-        </div>
-        <div style="background:var(--bg-subtle); padding:10px; border-radius:12px;">
-          <div class="label-xxs">Доставка очікує</div>
-          <strong class="tabular" style="font-size:15px; color:var(--accent);">${fmt(w.deliveryPending)}</strong>
-        </div>
-        <div style="background:var(--bg-subtle); padding:10px; border-radius:12px;">
-          <div class="label-xxs">Записів «Уточнити»</div>
-          <strong class="tabular" style="font-size:15px; color:${w.unknownCount > 0 ? 'var(--accent)' : 'var(--emerald)'};">${w.unknownCount}</strong>
-        </div>
+        ${cell('Виручка сьогодні', fmt(w.todayRev), 'var(--emerald)')}${cell('Витрати сьогодні', fmt(-w.todayOffPos))}
+        ${cell('Доставка очікує', fmt(w.deliveryPending), 'var(--accent)')}${cell('Записів «Уточнити»', w.unknownCount, w.unknownCount ? 'var(--accent)' : 'var(--emerald)')}
       </div>
-      <button class="btn ${closed ? 'btn-subtle' : 'btn-emerald'}" onclick="closeDayPulse()">
-        ${closed ? 'День вже закрито ✓' : 'День зійшовся • Закрити ✓'}
-      </button>
+      ${last ? `<div class="label-xs">Остання зміна закрита о ${Ledger.localParts(new Date(last.closed_at), last.timezone).hm}. Різниця при перерахунку: <strong>${fmt(last.difference_minor)}</strong>${last.joint ? ' (спільна звірка за кілька днів)' : ''}</div>` : ''}
+      <button class="btn btn-emerald" onclick="openReconcileModal()">${Ledger.openShiftOf(state, vId) ? 'Перерахувати касу і закрити' : 'Почати нову зміну'}</button>
     </div>
   `);
 }
 
-function closeDayPulse() {
-  state.dayClosed[activeVenueId()] = true;
-  saveState(); closeModal(); render();
-  toast('День зійшовся і закрито! ✓');
-}
 
 // =========================================================================
 // 8. ТЕМА, НАВІГАЦІЯ ТА ГОЛОВНИЙ РЕНДЕР
@@ -1815,25 +1732,19 @@ function render() {
   syncVenueDropdown();
   renderThemeIcon();
 
-  document.getElementById('pulse-dot').style.display = state.dayClosed[activeVenueId()] ? 'none' : 'block';
+  document.getElementById('pulse-dot').style.display = Ledger.openShiftOf(state, activeVenueId()) ? 'block' : 'none';
   renderNav();
 
   const main = document.getElementById('main-content');
-  if (state.tab === 'kasa') main.innerHTML = viewKasa();
-  else if (state.tab === 'debts') main.innerHTML = viewDebts();
-  else if (state.tab === 'shifts') main.innerHTML = viewShifts();
-  else main.innerHTML = viewLinks();
+  const view = { kasa: viewKasa, debts: viewDebts, shifts: viewShifts }[state.tab] || viewLinks;
+  main.innerHTML = statusStrips() + view();
 }
 
-window.addEventListener('online', () => {
-  if (state.offlineQueue && state.offlineQueue.length) {
-    state.offlineQueue = [];
-    saveState();
-    toast('Офлайн-черга синхронізована ✓');
-  }
-  render();
-});
-window.addEventListener('offline', render);
+// Друга вкладка записала дані: беремо їх, а не затираємо своїми.
+window.addEventListener('storage', (e) => { if (e.key === storageKey() && e.newValue) { state = loadState(); render(); } });
+// Після півночі або повернення в застосунок перераховуємо «Сьогодні».
+document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 
 initPwaManifestAndIcons();
 initInstallBanner();

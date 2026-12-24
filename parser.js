@@ -1,238 +1,217 @@
 // =========================================================================
-// УКРАЇНСЬКИЙ BATCH NLP-ПАРСЕР + WEB SPEECH API (uk-UA)
+// УКРАЇНСЬКИЙ ПАРСЕР ФРАЗ + WEB SPEECH API (uk-UA)
+// Примітка: \b у JavaScript не працює з кирилицею, тому слова порівнюємо токенами.
 // =========================================================================
-
 const VOICE_SYNONYMS = {
-  'село': 'сало',
-  'олівці': 'оливки',
-  'олівки': 'оливки',
-  'помідор': 'томати',
-  'помідори': 'томати',
-  'помідорів': 'томати',
-  'огірки': 'огірок',
-  'огірків': 'огірок'
+  'село': 'сало', 'олівці': 'оливки', 'олівки': 'оливки', 'помідор': 'томати', 'помідори': 'томати',
+  'помідорів': 'томати', 'огірки': 'огірок', 'огірків': 'огірок'
 };
+const VOICE_STOP_WORDS = new Set((
+  'купив купила купили взяв взяла потратив потратила витратив витратила заплатив заплатила оплатив оплатила віддав віддала ' +
+  'привезли поставили закрив закрила погасив погасила розрахувався розрахувалася видав видала видали забрав забрала поклав поклала ' +
+  'вніс внесла докинув кинув повернув повернула повернули борг боргу накладна накладну відстрочка реалізацію готівкою готівка готівку кеш кешем налом нал ' +
+  'карткою картка картки карти термінал терміналом рахунок рахунку безнал переказ переказом каси касу особистих особисті своїх своєї власні ' +
+  'мої гроші собі себе вчора сьогодні аванс зарплата зарплату ще також грн гривень гривні гривня за по з зі із в у на і а я під ' +
+  'кг г л мл шт ящ уп к k тис тисяч тисячі'
+).split(' '));
 
-const VOICE_STOP_WORDS = [
-  'купив', 'купила', 'взяв', 'взяла', 'потратив', 'потратила', 'витратив', 'витратила',
-  'заплатив', 'заплатила', 'оплатив', 'оплатила', 'віддав', 'віддала', 'привезли', 'поставили',
-  'закрив', 'закрила', 'погасив', 'погасила', 'розрахувався', 'розрахувалася',
-  'видав', 'видала', 'забрав', 'забрала', 'на базарі', 'на ринку', 'на кухню', 'на бар',
-  'в борг', 'у борг', 'борг', 'накладна', 'відстрочка', 'на реалізацію', 'під реалізацію',
-  'готівкою', 'готівка', 'кеш', 'налом', 'карткою', 'картка', 'термінал', 'рахунок',
-  'безнал', 'переказ', 'переказом', 'доставка', 'glovo', 'bolt', 'choice',
-  'з каси', 'в касу', 'з особистих', 'особисті', 'власні', 'мої гроші', 'собі', 'на себе',
-  'вчора', 'сьогодні', 'аванс', 'зарплата', 'зміна', 'зміну', 'ще', 'а також', 'і ще',
-  'грн', 'гривень', 'гривні', 'гривня', 'за', 'по'
-];
+const UNIT = '(кг|мл|шт|ящ|уп|г|л)';
+const NUM = '(\\d+(?:[.,]\\d+)?)';
+const NOT_LETTER = '(?![\\p{L}])';
+const stripApostrophes = (s) => (s || '').toLowerCase().replace(/[’'`ʼ]/g, '').trim();
+const words = (s) => stripApostrophes(s).split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+const hasStem = (ws, ...stems) => ws.some(w => stems.some(s => w.startsWith(s)));
+const hasWord = (ws, ...list) => ws.some(w => list.includes(w));
 
 function applyVoiceSynonyms(text) {
-  let out = text || '';
-  for (const [wrong, right] of Object.entries(VOICE_SYNONYMS)) {
-    out = out.replace(new RegExp('\\b' + wrong + '\\b', 'gi'), right);
-  }
-  return out;
+  return (text || '').replace(/[\p{L}]+/gu, w => VOICE_SYNONYMS[w.toLowerCase()] || w);
 }
 
-function detectChannelFromText(cleanLower) {
-  if (/glovo|bolt|choice|доставк|курєр/.test(cleanLower)) return 'delivery';
-  if (/картк|термінал|безнал|apple pay|google pay/.test(cleanLower)) return 'card';
-  if (/переказ|рахунок|iban|банк/.test(cleanLower)) return 'transfer';
-  if (/готівк|кеш|налом|з каси|в касу/.test(cleanLower)) return 'cash';
+function detectChannel(ws) {
+  if (hasStem(ws, 'готівк', 'кеш', 'налом', 'касир') || hasWord(ws, 'нал', 'каси', 'касу')) return 'cash';
+  if (hasStem(ws, 'картк', 'термінал', 'безнал') || hasWord(ws, 'карта', 'карти', 'картою', 'карті', 'терм') || (hasWord(ws, 'pay') && hasWord(ws, 'apple', 'google'))) return 'card';
+  if (hasStem(ws, 'переказ', 'рахунк', 'рахунок', 'iban', 'банківськ')) return 'transfer';
+  if (isDelivery(ws)) return 'delivery';
   return 'unknown';
 }
+const isDelivery = (ws) => hasStem(ws, 'glovo', 'глово', 'bolt', 'болт', 'wolt', 'вольт', 'choice');
 
-function detectExpenseCategory(cleanLower) {
-  if (/оливк|сир|соус|хліб|яйц|масло|борошн|цукор|спеці|риб|лосос|креветк|паст|макарон|олі|тунец|бекон|шинк|гриб|печериц|продукт|кухн|овоч|томат|огірок|зелен|фрукт|лимон|молок|вершк|мяс|курк|сал[оа]|лід|сироп|мандарин/.test(cleanLower)) {
-    return 'Продукти';
-  }
-  if (/серветк|хімі|миюч|пакет|фольг|пергамент|рукавичк|губк|папір|госп|стакан/.test(cleanLower)) {
-    return 'Господарчі';
-  }
-  if (/таксі|такси|доставк|курєр|пальн|бензин/.test(cleanLower)) {
-    return 'Логістика';
-  }
+const FIXED_STEMS = ['оренд', 'комунал', 'комуналк', 'інтернет', 'податк', 'єсв', 'електроенерг', 'світло', 'опаленн', 'страхув'];
+function detectExpenseCategory(text) {
+  const t = stripApostrophes(text);
+  if (hasStem(words(t), ...FIXED_STEMS)) return 'Постійні';
+  if (/оливк|сир|соус|хліб|яйц|масло|борошн|цукор|спеці|риб|лосос|креветк|паст|макарон|олія|олії|олію|тунец|бекон|шинк|гриб|печериц|продукт|кухн|овоч|томат|огірок|зелен|фрукт|лимон|молок|вершк|мяс|курк|сал[оа]|лід|мандарин|кава|каву|кави/.test(t)) return 'Продукти';
+  if (/серветк|хімі|миюч|пакет|фольг|пергамент|рукавичк|губк|папір|госп|стакан/.test(t)) return 'Господарчі';
+  if (/такс|доставк|курєр|пальн|бензин/.test(t)) return 'Логістика';
+  if (/коміс/.test(t)) return 'Комісії';
   return 'Інше';
 }
 
-function extractCleanItemLabel(rawText) {
-  let s = applyVoiceSynonyms(rawText || '')
-    .replace(/\d+(?:[.,]\d+)?\s*(к|k|тис\b|тисяч)/gi, ' ')
-    .replace(/\d+(?:[.,]\d+)?\s*(кг|л|шт|ящ)\b/gi, ' ')
-    .replace(/\d[\d\s]*\d|\d+/g, ' ');
-  for (const w of VOICE_STOP_WORDS) {
-    s = s.replace(new RegExp('(^|\\s)' + w + '(?=\\s|$)', 'gi'), ' ');
+// Повертає суму в копійках і прапорець, якщо суму треба перевірити очима.
+function extractAmount(raw) {
+  let s = stripApostrophes(raw)
+    .replace(/[№#]\s*[\p{L}-]*\d+/gu, ' ')
+    .replace(/\d+(?:[.,]\d+)?\s*%/g, ' ')
+    .replace(/\d{1,2}:\d{2}/g, ' ')
+    .replace(/(\d{1,3})((?:[ \u00a0]\d{3})+)(?!\d)/g, (_, a, b) => a + b.replace(/\s/g, ''));
+  let check = false;
+  // "1.200" у ЄС означає тисячу двісті
+  s = s.replace(/(^|[^\d.,])(\d{1,3})[.,](\d{3})(?!\d)/g, (_, p, a, b) => { check = true; return p + a + b; });
+  const f = (x) => parseFloat(x.replace(',', '.'));
+  const val = (n, k) => Math.round(f(n) * (k ? 1000 : 1) * 100);
+  const thousand = '(?:\\s*(к|k|тис|тисяч[аіу]?)' + NOT_LETTER + ')?';
+
+  const per = s.match(new RegExp(NUM + '\\s*(?:' + UNIT + NOT_LETTER + ')?[^\\d]{0,24}?\\sпо\\s+' + NUM + thousand, 'u'));
+  if (per) {
+    const qty = f(per[1]), unitPrice = val(per[3], per[4]);
+    return { qty, unit: per[2] || 'шт', unitPrice, amount: Math.round(qty * unitPrice), check };
   }
-  s = s.replace(/[.,;:!?()«»"']+/g, ' ').replace(/\s+/g, ' ').trim();
+  let qty = null, unit = null;
+  s = s.replace(new RegExp(NUM + '\\s*' + UNIT + NOT_LETTER, 'gu'), (_, n, u) => { if (qty === null) { qty = f(n); unit = u; } return ' '; });
+
+  const money = [...s.matchAll(new RegExp(NUM + thousand + '\\s*(грн|гривень|гривні|гривня|₴|євро|€|злотих|zł)?', 'gu'))];
+  if (!money.length) return { qty, unit, unitPrice: null, amount: 0, check: true };
+  const marked = money.filter(m => m[3]);
+  const pick = marked.length ? marked[marked.length - 1] : money[money.length - 1];
+  if (money.length > 1 && marked.length !== 1) check = true;
+  const amount = val(pick[1], pick[2]);
+  return { qty, unit, unitPrice: qty > 0 ? Math.round(amount / qty) : null, amount, check };
+}
+
+function extractLabel(text) {
+  const kept = applyVoiceSynonyms(text)
+    .replace(/[№#]\s*[\p{L}-]*\d+/gu, ' ')
+    .split(/[\s,;:!?()«»"]+/)
+    .filter(w => w && !/^[\d.,]+[\p{L}%₴€]{0,3}$/u.test(w) && !VOICE_STOP_WORDS.has(stripApostrophes(w)));
+  const s = kept.join(' ').replace(/[.]+$/, '').trim();
   return s ? capitalize(s) : '';
 }
 
-function extractQtyAndAmount(text) {
-  const lower = normUk(text);
-  let qty = null, unit = null, unitPrice = null, amount = 0;
+const matchByName = (list, text) => {
+  const t = stripApostrophes(text);
+  return list.find(s => t.includes(stripApostrophes(s.name)) || (s.aliases || []).some(a => a && t.includes(stripApostrophes(a)))) || null;
+};
+const matchExplicitSupplier = (text) => matchByName(getSuppliers(), text);
+const matchExplicitStaff = (text) => matchByName(getStaff(), text);
 
-  // "2 кг по 80" або "2 по 80"
-  const mulMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(кг|л|шт|ящ)?[^0-9]{0,22}\bпо\s*(\d+(?:[.,]\d+)?)/);
-  if (mulMatch) {
-    qty = parseFloat(mulMatch[1].replace(',', '.'));
-    unit = mulMatch[2] || 'шт';
-    unitPrice = parseFloat(mulMatch[3].replace(',', '.'));
-    amount = Math.round(qty * unitPrice);
-    return { qty, unit, unitPrice, amount, missingAmount: amount <= 0 };
-  }
-
-  // "5 кг 900" або "5 кг за 900 грн"
-  const qtyTotalMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(кг|л|шт|ящ)\s+(?:за\s+)?(\d+(?:[.,]\d+)?)(\s*(?:к|k|тис\b|тисяч))?/);
-  if (qtyTotalMatch) {
-    qty = parseFloat(qtyTotalMatch[1].replace(',', '.'));
-    unit = qtyTotalMatch[2];
-    let tot = parseFloat(qtyTotalMatch[3].replace(',', '.'));
-    if (qtyTotalMatch[4]) tot *= 1000;
-    amount = Math.round(tot);
-    unitPrice = qty > 0 ? Math.round(amount / qty) : null;
-    return { qty, unit, unitPrice, amount, missingAmount: amount <= 0 };
-  }
-
-  // "1.5к", "2 тис"
-  const kMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(к|k|тис\b|тисяч)/);
-  if (kMatch) {
-    const num = parseFloat(kMatch[1].replace(',', '.'));
-    if (!isNaN(num) && num > 0) amount = Math.round(num * 1000);
-  } else {
-    const nums = lower.match(/\d+(?:[.,]\d+)?/g);
-    if (nums && nums.length) {
-      amount = Math.round(parseFloat(nums[nums.length - 1].replace(',', '.')));
-    }
-  }
-
-  // Підсвітка, якщо сказали "грн" без цифри перед ним
-  const missingGrnNumber = /(^|\s)(?:за\s+)?(?:грн|гривень|гривні)(?=\s|$)/.test(lower) && !/\d+(?:[.,]\d+)?\s*(?:к|k|тис|тисяч)?\s*(?:грн|гривень|гривні)/.test(lower);
-  const missingAmount = amount <= 0 || missingGrnNumber;
-
-  return { qty, unit, unitPrice, amount: missingGrnNumber && amount <= 0 ? 0 : amount, missingAmount };
+function detectType(ws) {
+  const intoDrawer = hasWord(ws, 'касу');
+  if (intoDrawer && hasStem(ws, 'покла', 'поверну', 'вніс', 'внес', 'докину', 'кину')) return 'owner_deposit';
+  if (hasStem(ws, 'інкас')) return 'collection';
+  if (hasStem(ws, 'повернен') || (hasStem(ws, 'поверну') && hasStem(ws, 'клієнт', 'гост', 'покуп'))) return 'refund';
+  if (hasStem(ws, 'чайов')) return 'tips_payout';
+  if (hasStem(ws, 'виплат', 'надійшл', 'зарахув') && (isDelivery(ws) || hasStem(ws, 'доставк', 'термінал', 'еквайр'))) return 'payout';
+  if (hasStem(ws, 'виручк', 'виторг', 'продаж', 'продав', 'продал', 'наторг', 'заробил')) return 'income';
+  if (hasStem(ws, 'коміс')) return 'expense';
+  if (hasWord(ws, 'собі', 'себе') || hasStem(ws, 'вилучен') || (hasStem(ws, 'забра') && hasWord(ws, 'каси'))) return 'owner_draw';
+  const debt = hasStem(ws, 'борг');
+  if (hasStem(ws, 'погаси', 'розрахува') || (debt && hasStem(ws, 'закри', 'віддав', 'віддал', 'оплати', 'заплати'))) return 'debt_payment';
+  if (debt || hasStem(ws, 'накладн', 'відстрочк', 'реалізац')) return 'new_debt';
+  if (hasStem(ws, 'аванс', 'зарплат', 'фріланс', 'підмін', 'мийниц')) return 'staff_advance';
+  if (isDelivery(ws) && !hasStem(ws, 'купи', 'замови', 'оплат', 'заплат')) return 'income';
+  return 'expense';
 }
 
-function matchExplicitSupplier(cleanLower) {
-  return state.suppliers.find(s => {
-    const cleanName = normUk(s.name);
-    if (cleanLower.includes(cleanName)) return true;
-    return (s.aliases || []).some(alias => cleanLower.includes(normUk(alias)));
-  }) || null;
-}
-
-function matchExplicitStaff(cleanLower) {
-  return state.staff.find(st => {
-    const cleanName = normUk(st.name);
-    if (cleanLower.includes(cleanName)) return true;
-    return (st.aliases || []).some(alias => cleanLower.includes(normUk(alias)));
-  }) || null;
-}
-
-function parseSingleChunk(chunk, sharedDateGroup) {
-  const text = (chunk || '').trim();
-  if (!text) return null;
-  const normalized = applyVoiceSynonyms(text);
-  const cleanLower = normUk(normalized);
-
-  const { qty, unit, unitPrice, amount, missingAmount } = extractQtyAndAmount(normalized);
-  const channel = detectChannelFromText(cleanLower);
-  const funding = /з особист|особисті|мої гроші|сам дав|віктор дав/.test(cleanLower) ? 'personal' : 'cash_drawer';
-  const dateGroup = /\bвчора\b/.test(cleanLower) ? 'Вчора' : sharedDateGroup;
-
-  const matchedSup = matchExplicitSupplier(cleanLower);
-  const matchedStaff = matchExplicitStaff(cleanLower);
-  const isTaxi = /таксі|такси/.test(cleanLower);
-  const isFreelance = /фріланс|підмін/.test(cleanLower);
-
-  let itemLabel = extractCleanItemLabel(normalized);
-  if (isTaxi && !/таксі/i.test(itemLabel)) itemLabel = itemLabel ? `Таксі • ${itemLabel}` : 'Таксі';
-
-  const hasDebtRepayWords = /(закрив|закрила|віддав|віддала|оплатив|оплатила)\s+борг|погасив|погасила|розрахувався\s+з|розрахувалася\s+з/.test(cleanLower);
-  const hasNewDebtWords = /\b(в борг|у борг|накладна|відстрочка|на реалізацію|під реалізацію)\b/.test(cleanLower) || (/\bборг\b/.test(cleanLower) && !hasDebtRepayWords);
-  const hasAdvanceWords = isFreelance || /\b(аванс|зарплат|зміна|зміну|мийк)\b/.test(cleanLower) || (/\b(видав|видала)\b/.test(cleanLower) && !!matchedStaff);
-  const hasOwnerDrawWords = /(забрав\s+собі|забрала\s+собі|вилучення|на\s+себе)/.test(cleanLower);
-
-  let type = 'expense';
-  let category = detectExpenseCategory(cleanLower);
-  let counterpartyId = 'cp_direct_' + category.toLowerCase();
-  let counterpartyName = `Закупівля • ${category}`;
-  let note = itemLabel || text;
-  let needsSupplierConfirm = false;
-
-  if (hasOwnerDrawWords) {
-    type = 'owner_draw';
-    category = 'Вилучення власника';
-    counterpartyId = 'owner_self';
-    counterpartyName = 'Власник (особисте)';
-    note = itemLabel || 'Вилучення з каси';
-  } else if (hasAdvanceWords) {
-    type = 'staff_advance';
-    category = isFreelance ? 'Фріланс / зміна' : 'Аванс персоналу';
-    const st = matchedStaff || getStaff()[0] || state.staff[0];
-    counterpartyId = matchedStaff ? st.id : 'freelance';
-    counterpartyName = matchedStaff ? `${st.name} (${st.role})` : (itemLabel || 'Фріланс');
-    note = isFreelance ? (itemLabel || 'Фріланс / підміна') : 'Аванс персоналу';
-  } else if (hasDebtRepayWords) {
-    type = 'debt_payment';
-    category = 'Погашення FIFO';
-    if (matchedSup) {
-      counterpartyId = matchedSup.id;
-      counterpartyName = matchedSup.name;
-    } else {
-      counterpartyId = '';
-      counterpartyName = 'Оберіть постачальника';
-      needsSupplierConfirm = true;
-    }
-  } else if (hasNewDebtWords) {
-    type = 'new_debt';
-    category = 'Накладна в борг';
-    if (matchedSup) {
-      counterpartyId = matchedSup.id;
-      counterpartyName = matchedSup.name;
-    } else {
-      counterpartyId = 'new_supplier';
-      counterpartyName = `Постачальник • ${itemLabel || 'Новий'}`;
-      needsSupplierConfirm = true;
-    }
-  }
-
-  return {
-    keep: true,
-    rawText: text,
-    type,
-    amount: amount || 0,
-    missingAmount,
-    qty,
-    unit,
-    unitPrice,
-    method: channel === 'card' || channel === 'transfer' ? 'card' : 'cash',
-    channel,
-    funding,
-    dateGroup,
-    counterpartyId,
-    counterpartyName,
-    category,
-    note,
-    needsSupplierConfirm,
-    venueId: activeVenueId(),
-    externalId: 'voice_' + Date.now().toString().slice(-6) + '_' + Math.random().toString(36).slice(2, 5),
-    createdAt: new Date().toISOString()
+function applyTypeDefaults(p) {
+  p.needsSupplierConfirm = false;
+  p.counterpartyId = null;
+  p.counterpartyName = '';
+  p.scope = 'daily';
+  const labels = {
+    income: 'Виручка', refund: 'Повернення клієнту', owner_draw: 'Власник забрав', owner_deposit: 'Власник вніс',
+    collection: 'Інкасація', payout: 'Виплата на рахунок', tips_payout: 'Чайові персоналу', new_debt: 'Накладна в борг',
+    debt_payment: 'Погашення боргу', staff_advance: 'Аванс персоналу'
   };
+  p.category = labels[p.type] || detectExpenseCategory(p.rawText);
+  if (p.type === 'expense' && p.category === 'Постійні') p.scope = 'monthly_fixed';
+  if (['owner_draw', 'owner_deposit', 'collection', 'tips_payout'].includes(p.type) && p.channel === 'unknown') p.channel = 'cash';
+  if (p.type === 'payout' && p.channel !== 'card') p.channel = 'delivery';
+  if (p.type === 'new_debt' || p.type === 'debt_payment') {
+    const sup = matchExplicitSupplier(p.rawText);
+    if (sup) { p.counterpartyId = sup.id; p.counterpartyName = sup.name; }
+    else if (p.type === 'new_debt') { p.counterpartyId = 'new_supplier'; p.counterpartyName = p.note || 'Новий постачальник'; }
+    else p.needsSupplierConfirm = true;
+  } else if (p.type === 'staff_advance') {
+    const st = matchExplicitStaff(p.rawText);
+    if (st) { p.counterpartyId = st.id; p.counterpartyName = st.name; }
+    else p.counterpartyName = p.note || 'Персонал';
+  }
+  return p;
 }
 
-function parseVoiceCommand(rawText) {
-  const batch = parseVoiceBatch(rawText);
-  return batch[0] || null;
+function makeParsed(text, type, amount, extra = {}) {
+  return applyTypeDefaults({
+    keep: true, rawText: text, note: extractLabel(text), type, amount, check: false, qty: null, unit: null, unitPrice: null,
+    channel: 'unknown', funding: 'business', yesterday: false, venueId: activeVenueId(), ...extra
+  });
+}
+
+function parseSingleChunk(chunk, allYesterday) {
+  const text = applyVoiceSynonyms(chunk.trim());
+  const ws = words(text);
+  const { amount, check, qty, unit, unitPrice } = extractAmount(text);
+  let type = detectType(ws);
+  if (type === 'expense' && hasStem(ws, 'видав', 'видал') && matchExplicitStaff(text)) type = 'staff_advance';
+  const funding = hasStem(ws, 'особист', 'власн') || hasWord(ws, 'своєї', 'своїх', 'мої', 'моєї', 'моїх') ? 'personal' : 'business';
+  return makeParsed(text, type, amount, {
+    check, qty, unit, unitPrice, channel: detectChannel(ws), funding, yesterday: allYesterday || hasWord(ws, 'вчора')
+  });
+}
+
+// Кома між цифрами без пробілу є десятковою, решта ком розділяють операції.
+function splitChunks(text) {
+  const raw = text.replace(/(\d),(?=\d{1,2}(?!\d))/g, '$1\u0001')
+    .split(/[,;\n]|\s(?:і ще|а також)\s/i).map(c => c.replace(/\u0001/g, ',').trim()).filter(Boolean);
+  const out = [];
+  let carry = '';
+  for (const c of raw) {
+    if (/\d/.test(c)) { out.push((carry ? carry + ' ' : '') + c); carry = ''; }
+    else if (out.length && extractLabel(c) === '') out[out.length - 1] += ' ' + c;
+    else carry += (carry ? ' ' : '') + c;
+  }
+  if (carry) { if (out.length) out[out.length - 1] += ' ' + carry; else out.push(carry); }
+  return out;
+}
+
+// Вечірній звіт із чату: "розм 150 нал 412 терм 638,5 глово 94 молоко 23 ост 487"
+function parseReport(text) {
+  const pairs = [...stripApostrophes(text).matchAll(/([\p{L}][\p{L}\s.:-]*?)[\s:.=-]*(\d+(?:[.,]\d{1,2})?)(?![\d.,]*\d)/gu)]
+    .map(m => ({ label: m[1].trim(), amount: Ledger.toMinor(m[2]) }));
+  const role = (l) => {
+    const ws = words(l);
+    if (hasStem(ws, 'розм')) return 'opening_count';
+    if (hasStem(ws, 'ост', 'залиш', 'факт')) return 'cash_count';
+    if (hasStem(ws, 'чай')) return 'tips_payout';
+    if (hasWord(ws, 'нал') || hasStem(ws, 'готівк', 'кеш')) return 'cash';
+    if (hasStem(ws, 'терм', 'картк', 'безнал')) return 'card';
+    if (isDelivery(ws)) return 'delivery';
+    return null;
+  };
+  const roles = pairs.map(p => role(p.label));
+  const bare = (i) => words(pairs[i].label).length <= 2;
+  const strong = roles.filter((r, i) => (r === 'opening_count' || r === 'cash_count') && bare(i)).length;
+  const sales = roles.filter((r, i) => (r === 'cash' || r === 'card') && bare(i)).length;
+  if (pairs.length < 3 || !sales || strong + sales < 2) return null;
+  return pairs.map((p, i) => {
+    const r = roles[i], t = p.label;
+    if (r === 'opening_count' || r === 'cash_count') {
+      return { keep: true, rawText: t, note: r === 'opening_count' ? 'Розмін зранку' : 'Залишок у касі', type: r, amount: p.amount, channel: 'cash', funding: 'business', venueId: activeVenueId() };
+    }
+    if (r === 'cash' || r === 'card' || r === 'delivery') {
+      return makeParsed(t, 'income', p.amount, { channel: r, note: { cash: 'Виручка готівкою', card: 'Виручка термінал', delivery: 'Продажі через доставку' }[r] });
+    }
+    return makeParsed(t, r || 'expense', p.amount, { channel: 'cash', check: !r && detectExpenseCategory(t) === 'Інше' });
+  });
 }
 
 function parseVoiceBatch(rawText) {
   const text = (rawText || '').trim();
   if (!text) return [];
-  const sharedDateGroup = /\bвчора\b/i.test(text) ? 'Вчора' : 'Сьогодні';
-  const chunks = text.split(/,|;|\n|\bі ще\b|\bа також\b/i).map(c => c.trim()).filter(Boolean);
-  return chunks.map(c => parseSingleChunk(c, sharedDateGroup)).filter(Boolean);
+  const report = parseReport(text);
+  if (report) return report;
+  const allYesterday = /^\s*вчора(?![\p{L}])/iu.test(text);
+  return splitChunks(text).map(c => parseSingleChunk(c, allYesterday));
 }
-
 let recognition = null;
 function toggleVoiceRecognition() {
   const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -265,7 +244,6 @@ function toggleVoiceRecognition() {
       }
       ui.voiceText = transcript;
       ui.voiceBatch = parseVoiceBatch(transcript);
-      ui.voiceParsed = ui.voiceBatch[0] || null;
       renderSheet();
     };
     recognition.onerror = (event) => {
@@ -290,7 +268,6 @@ function toggleVoiceRecognition() {
 function onVoiceInputChange(val) {
   ui.voiceText = val;
   ui.voiceBatch = parseVoiceBatch(val);
-  ui.voiceParsed = ui.voiceBatch[0] || null;
   renderVoicePreviewOnly();
 }
 
@@ -298,198 +275,72 @@ function triggerVoicePreset(phrase) {
   ui.voiceFallbackHint = '';
   ui.voiceText = phrase;
   ui.voiceBatch = parseVoiceBatch(phrase);
-  ui.voiceParsed = ui.voiceBatch[0] || null;
   renderSheet();
 }
+
 
 function switchParsedType(idx, newType) {
   const p = ui.voiceBatch[idx];
   if (!p) return;
   p.type = newType;
-  p.needsSupplierConfirm = false;
-
-  if (newType === 'expense') {
-    p.category = detectExpenseCategory(normUk(p.note || p.rawText));
-    p.counterpartyId = 'cp_direct_' + p.category.toLowerCase();
-    p.counterpartyName = `Закупівля • ${p.category}`;
-  } else if (newType === 'new_debt') {
-    p.category = 'Накладна в борг';
-    const mSup = matchExplicitSupplier(normUk(p.rawText));
-    if (mSup) {
-      p.counterpartyId = mSup.id;
-      p.counterpartyName = mSup.name;
-    } else {
-      p.counterpartyId = 'new_supplier';
-      p.counterpartyName = `Постачальник • ${p.note || 'Новий'}`;
-      p.needsSupplierConfirm = true;
-    }
-  } else if (newType === 'debt_payment') {
-    p.category = 'Погашення FIFO';
-    const mSup = matchExplicitSupplier(normUk(p.rawText));
-    if (mSup) {
-      p.counterpartyId = mSup.id;
-      p.counterpartyName = mSup.name;
-    } else {
-      p.counterpartyId = '';
-      p.counterpartyName = 'Оберіть постачальника';
-      p.needsSupplierConfirm = true;
-    }
-  } else if (newType === 'staff_advance') {
-    p.category = 'Аванс персоналу';
-    const st = matchExplicitStaff(normUk(p.rawText)) || getStaff()[0] || state.staff[0];
-    p.counterpartyId = st.id;
-    p.counterpartyName = `${st.name} (${st.role})`;
-  } else if (newType === 'owner_draw') {
-    p.category = 'Вилучення власника';
-    p.counterpartyId = 'owner_self';
-    p.counterpartyName = 'Власник (особисте)';
-  }
+  applyTypeDefaults(p);
   renderVoicePreviewOnly();
 }
 
 function pickSupplierForVoice(idx, supId) {
   const p = ui.voiceBatch[idx];
-  if (!p) return;
-  if (supId === 'new_supplier') {
-    p.counterpartyId = 'new_supplier';
-    p.counterpartyName = `Постачальник • ${p.note || 'Новий'}`;
-    p.needsSupplierConfirm = true;
-  } else {
-    const sup = state.suppliers.find(s => s.id === supId);
-    if (sup) {
-      p.counterpartyId = sup.id;
-      p.counterpartyName = sup.name;
-      p.needsSupplierConfirm = false;
-    }
-  }
+  const sup = state.suppliers.find(s => s.id === supId);
+  if (!p || !sup) return;
+  p.counterpartyId = sup.id;
+  p.counterpartyName = sup.name;
+  p.needsSupplierConfirm = false;
   renderVoicePreviewOnly();
 }
 
+// Усі операції фрази зберігаються разом або не зберігається жодна.
 function commitVoiceBatch() {
   const items = (ui.voiceBatch || []).filter(p => p.keep);
-  if (!items.length) {
-    toast('Оберіть хоча б одну операцію');
-    return;
-  }
+  if (!items.length) { toast('Оберіть хоча б одну операцію'); return; }
+  const bad = items.find(p => !Number.isSafeInteger(p.amount) || p.amount < 0 || (p.amount === 0 && p.type !== 'cash_count' && p.type !== 'opening_count'));
+  if (bad) { toast(`Перевір суму для «${bad.note || bad.rawText}»`); return; }
+  if (items.some(p => p.type === 'debt_payment' && !p.counterpartyId)) { toast('Оберіть постачальника'); return; }
 
-  let savedCount = 0;
-  for (const p of items) {
-    if (!p.amount || p.amount <= 0) {
-      toast(`Перевір суму для «${p.note || p.rawText}»`);
-      return;
+  const opening = items.find(p => p.type === 'opening_count');
+  const count = items.find(p => p.type === 'cash_count');
+  const ops = items.filter(p => p.type !== 'opening_count' && p.type !== 'cash_count');
+  let warning = '';
+  const ok = mutate(() => {
+    if (opening) {
+      const sh = Ledger.openShiftOf(state, opening.venueId);
+      if (!sh || !sh.opening_confirmed) Ledger.openShift(state, opening.venueId, opening.amount);
+      else if (sh.opening_count_minor !== opening.amount) warning = `Розмін у звіті ${fmt(opening.amount)}, а зранку записано ${fmt(sh.opening_count_minor)}`;
     }
-    const ch = p.channel || 'unknown';
-    const funding = p.funding || 'cash_drawer';
-    const dateStr = p.dateGroup === 'Вчора' ? isoDaysAgo(1) : isoDaysAgo(0);
-
-    if (p.type === 'debt_payment') {
-      if (!p.counterpartyId) {
-        toast('Оберіть постачальника для списання FIFO');
-        return;
-      }
-      executeFifoPayment(p.counterpartyId, p.amount, ch === 'cash' ? 'cash' : 'card', 'voice', p.note || p.rawText, ch, funding);
-      savedCount++;
-      continue;
-    }
-
-    if (p.type === 'new_debt') {
-      let sup = state.suppliers.find(s => s.id === p.counterpartyId);
-      if (!sup) {
-        const newId = 'sup-' + Date.now() + '-' + savedCount;
-        const newName = p.counterpartyName || `Постачальник • ${p.note || 'Новий'}`;
-        sup = {
-          id: newId,
-          venueId: p.venueId,
-          name: newName,
-          aliases: p.note ? [normUk(p.note)] : [],
-          priceAlert: null,
-          invoices: []
-        };
-        state.suppliers.unshift(sup);
-      }
-      const num = 'НК-' + Math.floor(400 + Math.random() * 500);
-      sup.invoices.push({
-        id: 'inv-' + Date.now() + '-' + savedCount,
-        num,
-        date: p.dateGroup || 'Сьогодні',
-        due: 'В межах строку',
-        overdue: false,
-        total: p.amount,
-        paid: 0
-      });
-      savedCount++;
-      continue;
-    }
-
-    if (p.type === 'staff_advance') {
-      const st = state.staff.find(s => s.id === p.counterpartyId);
-      const vId = st ? st.venueId : p.venueId;
-      if (st) st.advances += p.amount;
-      if (funding !== 'personal' && ch === 'cash') state.venues[vId].cash -= p.amount;
-      else if (funding !== 'personal' && ch === 'card') state.venues[vId].card -= p.amount;
-      const txId = 'tx-' + Date.now() + '-' + savedCount;
-      state.transactions.unshift({
-        id: txId,
-        venueId: vId,
-        date: dateStr,
-        dateGroup: p.dateGroup || 'Сьогодні',
-        time: nowTime(),
-        type: 'staff_advance',
-        amount: -p.amount,
-        method: ch === 'cash' ? 'cash' : 'card',
-        channel: ch,
-        funding,
-        qty: p.qty,
-        unit: p.unit,
-        unitPrice: p.unitPrice,
-        counterparty: p.counterpartyName,
-        counterpartyId: p.counterpartyId,
-        category: p.category || 'Аванс персоналу',
-        source: 'voice',
-        externalId: p.externalId,
-        comment: p.note || p.rawText
-      });
-      if (!navigator.onLine) state.offlineQueue.push(txId);
-      savedCount++;
-      continue;
-    }
-
-    // Expense або Owner Draw
-    if (funding !== 'personal') {
-      if (ch === 'cash') state.venues[p.venueId].cash -= p.amount;
-      else if (ch === 'card') state.venues[p.venueId].card -= p.amount;
-    }
-    const txId = 'tx-' + Date.now() + '-' + savedCount;
-    state.transactions.unshift({
-      id: txId,
-      venueId: p.venueId,
-      date: dateStr,
-      dateGroup: p.dateGroup || 'Сьогодні',
-      time: nowTime(),
-      type: p.type,
-      amount: -p.amount,
-      method: ch === 'cash' ? 'cash' : 'card',
-      channel: ch,
-      funding,
-      qty: p.qty,
-      unit: p.unit,
-      unitPrice: p.unitPrice,
-      counterparty: p.counterpartyName,
-      counterpartyId: p.counterpartyId,
-      category: p.category,
-      source: 'voice',
-      externalId: p.externalId,
-      comment: p.note || p.rawText
-    });
-    if (!navigator.onLine) state.offlineQueue.push(txId);
-    savedCount++;
-  }
-
-  saveState();
+    for (const p of ops) postParsed(p);
+  });
+  if (!ok) return;
   ui.voiceText = '';
   ui.voiceBatch = [];
-  ui.voiceParsed = null;
   closeSheet();
   render();
-  toast(savedCount > 1 ? `Збережено операцій: ${savedCount} ✓` : 'Операцію збережено ✓');
+  if (warning || !count) toast(warning || (ops.length > 1 ? `Збережено операцій: ${ops.length} ✓` : 'Операцію збережено ✓'));
+  if (count) openReconcileModal(count.amount);
+}
+
+function postParsed(p) {
+  const venueId = p.venueId;
+  let cpId = p.counterpartyId, cpName = p.counterpartyName;
+  if (p.type === 'new_debt' && (!cpId || cpId === 'new_supplier')) {
+    const sup = addSupplier(venueId, cpName || p.note || 'Новий постачальник');
+    cpId = sup.id; cpName = sup.name;
+  }
+  if (p.type === 'debt_payment' && p.amount > supDebt({ id: cpId })) throw new Error('Оплата більша за борг постачальнику');
+  if (p.type === 'tips_payout' && p.amount > -Ledger.balance(state, 'tips', venueId)) throw new Error('Чайових на видачу менше. Спершу додайте Z-звіт із чайовими');
+  const fields = {
+    ...Ledger.entry(p.type, p.amount, p.channel, p.funding, cpId), tag: p.type, scope: p.scope || 'daily', venue_id: venueId,
+    counterparty_id: cpId, counterparty: cpName || '', category: p.category, note: p.note || p.rawText,
+    item: p.qty ? { qty: p.qty, unit: p.unit, unit_price_minor: p.unitPrice } : null,
+    source: { type: 'voice', external_id: null, confirmed_by_user: true }
+  };
+  if (p.yesterday) fields.business_date = Ledger.addDays(Ledger.currentDate(state, venueId), -1);
+  return Ledger.post(state, fields);
 }
